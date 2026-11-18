@@ -1,7 +1,20 @@
 @import "tailwindcss";
 
+@variant dark (&:where(.dark, .dark *));
+
 @layer base {
   body {
-    @apply bg-slate-50 text-slate-900 antialiased selection:bg-indigo-600 selection:text-white;
+    @apply bg-slate-50 text-slate-900 antialiased selection:bg-indigo-600 selection:text-white transition-colors duration-200 dark:bg-slate-950 dark:text-slate-100;
+  }
+}
+
+/* Custom scrollbars and utility classes */
+@layer utilities {
+  .no-scrollbar::-webkit-scrollbar {
+    display: none;
+  }
+  .no-scrollbar {
+    -ms-overflow-style: none;
+    scrollbar-width: none;
   }
 }

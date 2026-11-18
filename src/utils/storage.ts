@@ -1,12 +1,14 @@
-import type { Category, PaymentMethod, Product, ProductReview, PymeTenant } from '../types/erp';
+import type { Category, CustomerOrder, PaymentMethod, Product, ProductReview, PymeTenant, UserAccount } from '../types/erp';
 
 const KEYS = {
-  PYMES: 'erp_pymes_v2',
-  CATEGORIES: 'erp_categories_v2',
-  PRODUCTS: 'erp_products_v2',
-  PAYMENTS: 'erp_payments_v2',
-  REVIEWS: 'erp_reviews_v2',
-  SESSION: 'erp_session_v2',
+  PYMES: 'erp_pymes_v3',
+  CATEGORIES: 'erp_categories_v3',
+  PRODUCTS: 'erp_products_v3',
+  PAYMENTS: 'erp_payments_v3',
+  REVIEWS: 'erp_reviews_v3',
+  USERS: 'erp_users_v3',
+  ORDERS: 'erp_orders_v3',
+  SESSION: 'erp_session_v3',
 };
 
 export function createSvgLogo(initials: string, businessName: string, bgHex: string): string {
@@ -34,6 +36,91 @@ function createSvgPlaceholder(title: string, bgHex: string): string {
   </svg>`;
   return `data:image/svg+xml;utf8,${encodeURIComponent(svg)}`;
 }
+
+export const DEMO_CREDENTIALS = [
+  {
+    label: 'Super Admin Global',
+    email: 'admin@plataforma.cl',
+    password: 'Admin@2026!Global',
+    role: 'SUPER_ADMIN' as const,
+  },
+  {
+    label: 'PyME Puerto Valpo',
+    email: 'contacto@puertovalpo.cl',
+    password: 'Valpo#2026!Cafeteria',
+    role: 'PYME_ADMIN' as const,
+  },
+  {
+    label: 'PyME Costa Pacífico',
+    email: 'ventas@costapacifico.cl',
+    password: 'Costa#2026!Pacifico',
+    role: 'PYME_ADMIN' as const,
+  },
+  {
+    label: 'PyME Botánica Sur',
+    email: 'hola@botanicasur.cl',
+    password: 'Botanica#2026!Sur',
+    role: 'PYME_ADMIN' as const,
+  },
+  {
+    label: 'Cliente Registrado',
+    email: 'cliente@ejemplo.cl',
+    password: 'Cliente#2026!Compras',
+    role: 'CLIENT_USER' as const,
+  },
+];
+
+export const INITIAL_USERS: UserAccount[] = [
+  {
+    id: 'user-admin',
+    email: 'admin@plataforma.cl',
+    name: 'Super Admin NexoPyME',
+    role: 'SUPER_ADMIN',
+    passwordSalt: '72fba58b6fb7ae4ddd7930fc7e1bae65',
+    passwordHash: 'f86dadb70ceca31831bb058db824cd55b0301cd2de7d3cec19669a95f9003d0d',
+    createdAt: '2026-09-01',
+  },
+  {
+    id: 'user-pyme-1',
+    email: 'contacto@puertovalpo.cl',
+    name: 'Tostaduría Puerto Valpo',
+    role: 'PYME_ADMIN',
+    pymeId: 'pyme-1',
+    passwordSalt: 'ae5b1ebb04e1f8a2483aabe10aca9d29',
+    passwordHash: '58ceadf12fa7997275b1a2c7b39f25da29286aa8cc5e8bd5542ac0a6d5a6b41d',
+    createdAt: '2026-09-12',
+  },
+  {
+    id: 'user-pyme-2',
+    email: 'ventas@costapacifico.cl',
+    name: 'Ferretería Costa Pacífico',
+    role: 'PYME_ADMIN',
+    pymeId: 'pyme-2',
+    passwordSalt: 'aba95fad3ba7e0b26d6f2d7fe2e8ba01',
+    passwordHash: '6bc8bdf702853db41851fbd730fc3bbbdcf32498922f6d9f45aac555d22d007f',
+    createdAt: '2026-10-03',
+  },
+  {
+    id: 'user-pyme-3',
+    email: 'hola@botanicasur.cl',
+    name: 'Botánica & Hogar Sur',
+    role: 'PYME_ADMIN',
+    pymeId: 'pyme-3',
+    passwordSalt: 'b6e161f7493a8e257486ce74c35b577c',
+    passwordHash: 'da359160446fc17bc5b2689267a437a94010f5c6238616a881ff212b10580867',
+    createdAt: '2026-10-28',
+  },
+  {
+    id: 'user-client-1',
+    email: 'cliente@ejemplo.cl',
+    name: 'Francisca Lagos',
+    role: 'CLIENT_USER',
+    phone: '+56 9 8412 9901',
+    passwordSalt: 'ec528c190dafee236d0eda04d0a3e77a',
+    passwordHash: '4ae39ecee936913fa280df6d52b38d8b26d0a90f264c20f4a85966b092fc7555',
+    createdAt: '2026-11-01',
+  },
+];
 
 export const INITIAL_PYMES: PymeTenant[] = [
   {
@@ -297,6 +384,29 @@ export const INITIAL_PAYMENTS: PaymentMethod[] = [
     type: 'LINK_PAGO',
     instructions: 'Te enviamos link de pago automático a tu WhatsApp o correo al confirmar el pedido.',
     enabled: true,
+  },
+];
+
+export const INITIAL_ORDERS: CustomerOrder[] = [
+  {
+    id: 'ord-1001',
+    pymeId: 'pyme-1',
+    pymeName: 'Tostaduría Puerto Valpo',
+    customerEmail: 'cliente@ejemplo.cl',
+    customerName: 'Francisca Lagos',
+    customerPhone: '+56 9 8412 9901',
+    items: [
+      {
+        productId: 'prod-1',
+        productName: 'Blend Cerro Alegre 500g',
+        price: 13990,
+        quantity: 2,
+      },
+    ],
+    totalAmount: 27980,
+    paymentMethodName: 'Webpay Plus (Débito / Crédito)',
+    status: 'ENTREGADO',
+    createdAt: '2026-11-12',
   },
 ];
 

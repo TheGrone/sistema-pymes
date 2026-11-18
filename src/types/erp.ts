@@ -1,4 +1,16 @@
-export type SystemRole = 'SUPER_ADMIN' | 'PYME_ADMIN' | 'PUBLIC_STORE';
+export type SystemRole = 'SUPER_ADMIN' | 'PYME_ADMIN' | 'CLIENT_USER' | 'PUBLIC_STORE';
+
+export interface UserAccount {
+  id: string;
+  email: string;
+  name: string;
+  role: 'SUPER_ADMIN' | 'PYME_ADMIN' | 'CLIENT_USER';
+  pymeId?: string; // Asignado exclusivamente si role === 'PYME_ADMIN'
+  passwordHash: string;
+  passwordSalt: string;
+  phone?: string;
+  createdAt: string;
+}
 
 export interface PymeTenant {
   id: string;
@@ -59,4 +71,25 @@ export interface PaymentMethod {
   type: 'TRANSFERENCIA' | 'TARJETA' | 'EFECTIVO' | 'LINK_PAGO';
   instructions: string;
   enabled: boolean;
+}
+
+export interface CustomerOrder {
+  id: string;
+  pymeId: string;
+  pymeName: string;
+  customerEmail: string;
+  customerName: string;
+  customerPhone?: string;
+  items: {
+    productId: string;
+    productName: string;
+    price: number;
+    quantity: number;
+    imageUrl?: string;
+  }[];
+  totalAmount: number;
+  paymentMethodName: string;
+  paymentInstructions?: string;
+  status: 'CONFIRMADO' | 'EN_PREPARACION' | 'ENTREGADO';
+  createdAt: string;
 }
