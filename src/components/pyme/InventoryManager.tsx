@@ -41,11 +41,13 @@ export const InventoryManager: React.FC = () => {
     name: '',
     description: '',
     price: 0,
+    compareAtPrice: undefined,
     stock: 10,
     minStock: 3,
     imageUrl: '',
     featured: false,
     active: true,
+    warrantyMonths: 6,
   });
 
   const filteredProducts = useMemo(() => {
@@ -82,11 +84,13 @@ export const InventoryManager: React.FC = () => {
       name: '',
       description: '',
       price: 9990,
+      compareAtPrice: 12990,
       stock: 10,
       minStock: 3,
       imageUrl: '',
-      featured: false,
+      featured: true,
       active: true,
+      warrantyMonths: 6,
     });
     setIsProductModalOpen(true);
   };
@@ -99,11 +103,13 @@ export const InventoryManager: React.FC = () => {
       name: product.name,
       description: product.description,
       price: product.price,
+      compareAtPrice: product.compareAtPrice,
       stock: product.stock,
       minStock: product.minStock,
       imageUrl: product.imageUrl,
       featured: product.featured,
       active: product.active,
+      warrantyMonths: product.warrantyMonths || 6,
     });
     setIsProductModalOpen(true);
   };
@@ -435,9 +441,11 @@ export const InventoryManager: React.FC = () => {
                 />
               </div>
 
-              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <div>
-                  <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300">Precio (CLP)</label>
+                  <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300">
+                    Precio Venta IVA Incluido (CLP)
+                  </label>
                   <input
                     required
                     type="number"
@@ -448,6 +456,27 @@ export const InventoryManager: React.FC = () => {
                   />
                 </div>
                 <div>
+                  <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300">
+                    Precio Antes / Referencia (Oferta)
+                  </label>
+                  <input
+                    type="number"
+                    min={0}
+                    placeholder="Opcional para mostrar % dcto"
+                    value={form.compareAtPrice ?? ''}
+                    onChange={(e) =>
+                      setForm({
+                        ...form,
+                        compareAtPrice: e.target.value ? Number(e.target.value) : undefined,
+                      })
+                    }
+                    className="mt-1 w-full rounded-xl border border-slate-300 px-3 py-2 text-sm dark:border-slate-700 dark:bg-slate-800 dark:text-white"
+                  />
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                <div>
                   <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300">Stock Actual</label>
                   <input
                     required
@@ -455,6 +484,17 @@ export const InventoryManager: React.FC = () => {
                     min={0}
                     value={form.stock}
                     onChange={(e) => setForm({ ...form, stock: Number(e.target.value) })}
+                    className="mt-1 w-full rounded-xl border border-slate-300 px-3 py-2 text-sm dark:border-slate-700 dark:bg-slate-800 dark:text-white"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300">Garantía (Meses)</label>
+                  <input
+                    required
+                    type="number"
+                    min={6}
+                    value={form.warrantyMonths ?? 6}
+                    onChange={(e) => setForm({ ...form, warrantyMonths: Math.max(6, Number(e.target.value)) })}
                     className="mt-1 w-full rounded-xl border border-slate-300 px-3 py-2 text-sm dark:border-slate-700 dark:bg-slate-800 dark:text-white"
                   />
                 </div>
@@ -469,6 +509,16 @@ export const InventoryManager: React.FC = () => {
                   />
                 </div>
               </div>
+
+              <label className="flex items-center gap-2 text-xs font-semibold text-slate-700 dark:text-slate-300 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={form.featured}
+                  onChange={(e) => setForm({ ...form, featured: e.target.checked })}
+                  className="rounded border-slate-300 text-indigo-600"
+                />
+                <span>Destacar en vitrina con sello "🔥 Más Vendido"</span>
+              </label>
 
               <div className="flex justify-end gap-2 pt-2 border-t border-slate-100 dark:border-slate-800">
                 <button

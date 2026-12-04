@@ -1,0 +1,7 @@
+User-agent: *
+Allow: /
+Allow: /tienda/
+Disallow: /admin/
+Disallow: /panel-privado/
+
+Sitemap: https://nexopyme.cl/sitemap.xml

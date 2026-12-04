@@ -1,27 +1,50 @@
 import React, { useMemo, useState } from 'react';
 import {
+  ArrowUpDown,
+  BadgeCheck,
+  BadgePercent,
   Building2,
   CheckCircle2,
   Clock,
   CreditCard,
   ExternalLink,
+  FileCheck2,
+  Flame,
   MapPin,
   MessageCircle,
+  Minus,
   Phone,
+  Plus,
+  ReceiptText,
+  RotateCcw,
   Search,
+  ShieldCheck,
   ShoppingBag,
   ShoppingCart,
+  Sparkles,
   Star,
+  Truck,
   UserCheck,
   X,
 } from 'lucide-react';
 import { useTenant } from '../../context/TenantContext';
-import type { Product } from '../../types/erp';
-import { formatCLP } from '../../utils/formatters';
+import type { CustomerOrder, Product } from '../../types/erp';
+import {
+  calculateChileanTax,
+  formatChileanRut,
+  formatCLP,
+  getDiscountPercent,
+  isValidChileanRut,
+} from '../../utils/formatters';
+import { PymeExplorerCarousel } from './PymeExplorerCarousel';
+import { trackConversionEvent } from '../../utils/telemetryAndBackup';
+
+type SortOption = 'featured' | 'discount' | 'price_asc' | 'price_desc';
 
 export const PublicCatalog: React.FC = () => {
   const {
     currentPyme,
+    selectStorePyme,
     currentUser,
     pymeCategories,
     pymeProducts,
@@ -29,20 +52,33 @@ export const PublicCatalog: React.FC = () => {
     pymeReviews,
     addReview,
     processStoreCheckout,
+    openLegalModal,
   } = useTenant();
 
   const [activeTab, setActiveTab] = useState<'catalog' | 'branch'>('catalog');
   const [selectedCat, setSelectedCat] = useState<string>('ALL');
+  const [sortBy, setSortBy] = useState<SortOption>('featured');
   const [search, setSearch] = useState<string>('');
   const [cart, setCart] = useState<Record<string, number>>({});
   const [selectedPaymentId, setSelectedPaymentId] = useState<string>('');
-  const [orderConfirmed, setOrderConfirmed] = useState<boolean>(false);
 
-  // Modal de Detalle de Producto y Reseñas
+  // Campos de Checkout Tributario y Legal
+  const [taxDocType, setTaxDocType] = useState<'BOLETA' | 'FACTURA'>('BOLETA');
+  const [buyerRut, setBuyerRut] = useState<string>(currentUser?.rut || '');
+  const [buyerRazonSocial, setBuyerRazonSocial] = useState<string>('');
+  const [buyerGiro, setBuyerGiro] = useState<string>('');
+  const [guestName, setGuestName] = useState<string>('');
+  const [guestEmail, setGuestEmail] = useState<string>('');
+  const [acceptedCheckoutTerms, setAcceptedCheckoutTerms] = useState<boolean>(true);
+  const [checkoutError, setCheckoutError] = useState<string | null>(null);
+  const [confirmedOrder, setConfirmedOrder] = useState<CustomerOrder | null>(null);
+
+  // Modal de Detalle de Producto y Reseñas (con Honeypot antispam)
   const [inspectingProduct, setInspectingProduct] = useState<Product | null>(null);
   const [reviewAuthor, setReviewAuthor] = useState('');
   const [reviewRating, setReviewRating] = useState(5);
   const [reviewComment, setReviewComment] = useState('');
+  const [honeypotTrap, setHoneypotTrap] = useState('');
   const [reviewSent, setReviewSent] = useState(false);
 
   const enabledPayments = useMemo(
@@ -50,9 +86,15 @@ export const PublicCatalog: React.FC = () => {
     [pymePayments]
   );
 
+  const storeGlobalRating = useMemo(() => {
+    if (pymeReviews.length === 0) return { avg: 5.0, count: 0 };
+    const sum = pymeReviews.reduce((acc, r) => acc + r.rating, 0);
+    return { avg: Number((sum / pymeReviews.length).toFixed(1)), count: pymeReviews.length };
+  }, [pymeReviews]);
+
   const visibleProducts = useMemo(() => {
     const q = search.toLowerCase();
-    return pymeProducts.filter((p) => {
+    const filtered = pymeProducts.filter((p) => {
       if (!p.active) return false;
       if (selectedCat !== 'ALL' && p.categoryId !== selectedCat) return false;
       if (q && !p.name.toLowerCase().includes(q) && !p.description.toLowerCase().includes(q)) {
@@ -60,10 +102,25 @@ export const PublicCatalog: React.FC = () => {
       }
       return true;
     });
-  }, [pymeProducts, selectedCat, search]);
+
+    return [...filtered].sort((a, b) => {
+      if (sortBy === 'price_asc') return a.price - b.price;
+      if (sortBy === 'price_desc') return b.price - a.price;
+      if (sortBy === 'discount') {
+        return getDiscountPercent(b.price, b.compareAtPrice) - getDiscountPercent(a.price, a.compareAtPrice);
+      }
+      // featured default
+      return Number(b.featured) - Number(a.featured);
+    });
+  }, [pymeProducts, selectedCat, search, sortBy]);
 
   const addToCart = (productId: string, maxStock: number) => {
-    setOrderConfirmed(false);
+    setConfirmedOrder(null);
+    setCheckoutError(null);
+    const prod = pymeProducts.find((p) => p.id === productId);
+    if (prod) {
+      trackConversionEvent('add_to_cart', currentPyme.businessName, prod.name, prod.price);
+    }
     setCart((prev) => {
       const currentQty = prev[productId] ?? 0;
       if (currentQty >= maxStock) return prev;
@@ -98,6 +155,17 @@ export const PublicCatalog: React.FC = () => {
     [cartItems]
   );
 
+  const totalSavings = useMemo(
+    () =>
+      cartItems.reduce((sum, item) => {
+        const diff = (item.product.compareAtPrice || item.product.price) - item.product.price;
+        return sum + Math.max(0, diff) * item.quantity;
+      }, 0),
+    [cartItems]
+  );
+
+  const taxBreakdown = useMemo(() => calculateChileanTax(totalAmount), [totalAmount]);
+
   const totalCartCount = useMemo(
     () => cartItems.reduce((sum, item) => sum + item.quantity, 0),
     [cartItems]
@@ -105,35 +173,82 @@ export const PublicCatalog: React.FC = () => {
 
   const handleCheckout = () => {
     if (cartItems.length === 0) return;
-    const selectedMethod = enabledPayments.find((p) => p.id === selectedPaymentId) || enabledPayments[0];
-    const methodName = selectedMethod?.name || 'Coordinar con la PyME';
-    processStoreCheckout(
+    setCheckoutError(null);
+
+    if (!acceptedCheckoutTerms) {
+      setCheckoutError('Debes aceptar los Términos y Condiciones antes de emitir la compra.');
+      return;
+    }
+
+    if (taxDocType === 'FACTURA') {
+      if (!buyerRut || !isValidChileanRut(buyerRut)) {
+        setCheckoutError('Ingresa un RUT tributario válido (Módulo 11) para emitir Factura Electrónica.');
+        return;
+      }
+      if (!buyerRazonSocial.trim() || !buyerGiro.trim()) {
+        setCheckoutError('Completa Razón Social y Giro Comercial para la Factura SII.');
+        return;
+      }
+    }
+
+    const finalEmail = currentUser?.email || guestEmail.trim();
+    const finalName = currentUser?.name || guestName.trim();
+    if (!finalEmail || !finalName) {
+      setCheckoutError('Indica tu nombre y correo electrónico para enviarte la Boleta/Factura Electrónica.');
+      return;
+    }
+
+    const selectedMethod =
+      enabledPayments.find((p) => p.id === selectedPaymentId) || enabledPayments[0];
+    const methodName = selectedMethod?.name || 'Pago Directo Verificado';
+
+    const order = processStoreCheckout(
       cartItems.map((i) => ({ productId: i.product.id, quantity: i.quantity })),
       methodName,
-      currentUser
-        ? { name: currentUser.name, email: currentUser.email, phone: currentUser.phone }
-        : undefined
+      {
+        taxDocumentType: taxDocType,
+        buyerRut: buyerRut || currentUser?.rut,
+        buyerRazonSocial: taxDocType === 'FACTURA' ? buyerRazonSocial : undefined,
+        buyerGiro: taxDocType === 'FACTURA' ? buyerGiro : undefined,
+        customerName: finalName,
+        customerEmail: finalEmail,
+        customerPhone: currentUser?.phone,
+        acceptedTerms: acceptedCheckoutTerms,
+      }
     );
+
     setCart({});
-    setOrderConfirmed(true);
+    setConfirmedOrder(order);
+    trackConversionEvent(
+      'purchase',
+      currentPyme.businessName,
+      `${order.taxDocumentType} ${order.folioSii}`,
+      order.totalAmount
+    );
   };
 
-  // Reseñas del producto seleccionado
   const inspectingReviews = useMemo(() => {
     if (!inspectingProduct) return [];
     return pymeReviews.filter((r) => r.productId === inspectingProduct.id);
   }, [pymeReviews, inspectingProduct]);
 
   const inspectingAverageRating = useMemo(() => {
-    if (inspectingReviews.length === 0) return 5;
+    if (inspectingReviews.length === 0) return 5.0;
     const sum = inspectingReviews.reduce((acc, r) => acc + r.rating, 0);
     return Number((sum / inspectingReviews.length).toFixed(1));
   }, [inspectingReviews]);
 
   const handleAddReviewSubmit = (e: React.FormEvent) => {
     e.preventDefault();
+    // Filtro Antispam Honeypot silencioso contra bots
+    if (honeypotTrap.trim() !== '') return;
     if (!inspectingProduct || !reviewComment.trim()) return;
-    addReview(inspectingProduct.id, reviewAuthor || currentUser?.name || 'Cliente Verificado', reviewRating, reviewComment);
+    addReview(
+      inspectingProduct.id,
+      reviewAuthor || currentUser?.name || 'Comprador Verificado',
+      reviewRating,
+      reviewComment
+    );
     setReviewComment('');
     setReviewAuthor('');
     setReviewRating(5);
@@ -143,157 +258,298 @@ export const PublicCatalog: React.FC = () => {
 
   const getProductRatingInfo = (productId: string) => {
     const revs = pymeReviews.filter((r) => r.productId === productId);
-    if (revs.length === 0) return { avg: 5, count: 0 };
+    if (revs.length === 0) return { avg: 5.0, count: 0 };
     const avg = revs.reduce((a, b) => a + b.rating, 0) / revs.length;
     return { avg: Number(avg.toFixed(1)), count: revs.length };
   };
 
-  const cleanPhoneForWhatsApp = (phone: string) => {
-    return phone.replace(/[^\d]/g, '');
-  };
+  const cleanPhoneForWhatsApp = (phone: string) => phone.replace(/[^\d]/g, '');
 
   const encodedMapLocation = encodeURIComponent(
     currentPyme.mapQuery || `${currentPyme.address}, ${currentPyme.city}, Chile`
   );
 
+  const brandPrimary = currentPyme.accentColor || '#b45309';
+  const brandSecondary = currentPyme.secondaryColor || brandPrimary;
+  const heroStyle = currentPyme.heroStyle || 'gradient';
+  const cardStyle = currentPyme.cardStyle || 'rounded';
+
+  const heroBackground = useMemo(() => {
+    if (heroStyle === 'editorial') {
+      return `linear-gradient(120deg, #090d16 0%, #1e293b 55%, ${brandPrimary} 100%)`;
+    }
+    if (heroStyle === 'glass') {
+      return `radial-gradient(circle at 18% 20%, ${brandSecondary}55, transparent 48%), linear-gradient(135deg, ${brandPrimary} 0%, #0f172a 88%)`;
+    }
+    if (heroStyle === 'minimal') {
+      return `linear-gradient(135deg, ${brandPrimary} 0%, ${brandPrimary}dd 100%)`;
+    }
+    return `radial-gradient(circle at 85% 15%, rgba(255,255,255,0.2), transparent 45%), linear-gradient(135deg, ${brandPrimary} 0%, ${brandSecondary} 48%, #090d16 100%)`;
+  }, [heroStyle, brandPrimary, brandSecondary]);
+
+  const cardRadiusClass =
+    cardStyle === 'sharp' ? 'rounded-xl' : cardStyle === 'bordered' ? 'rounded-2xl' : 'rounded-3xl';
+
   return (
-    <div className="mx-auto max-w-7xl space-y-5 px-3.5 py-4 sm:px-6 sm:py-6">
-      
-      {/* Banner Principal con Logotipo Oficial de la PyME y Datos de Sede */}
-      <div
-        className="relative overflow-hidden rounded-3xl p-5 sm:p-8 text-white shadow-xl transition-all"
-        style={{
-          background: `linear-gradient(135deg, ${currentPyme.accentColor} 0%, #090d16 100%)`,
-        }}
+    <div className="mx-auto max-w-7xl space-y-6 px-3.5 py-4 sm:px-6 sm:py-6 pb-24 lg:pb-10">
+      {/* Carrusel Interactivo + Buscador y Favoritos de PyMEs para Compradores y Visitantes */}
+      {currentUser?.role !== 'PYME_ADMIN' && (
+        <PymeExplorerCarousel
+          onSelectPyme={(id) => {
+            selectStorePyme(id);
+            setSelectedCat('ALL');
+            setCart({});
+            setConfirmedOrder(null);
+            setActiveTab('catalog');
+          }}
+        />
+      )}
+
+      {/* Cinta Promocional Exclusiva de esta PyME */}
+      {currentPyme.promoBannerText && (
+        <div
+          className="rounded-2xl px-4 py-2.5 text-center text-xs font-extrabold text-white shadow-sm"
+          style={{
+            background: `linear-gradient(90deg, ${brandPrimary} 0%, ${brandSecondary} 100%)`,
+          }}
+        >
+          {currentPyme.promoBannerText}
+        </div>
+      )}
+
+      {/* =====================================================================
+          HERO COMERCIAL CON IDENTIDAD VISUAL EXCLUSIVA DE ESTA PYME
+         ===================================================================== */}
+      <section
+        className={`relative overflow-hidden ${cardRadiusClass} p-6 sm:p-9 text-white shadow-xl`}
+        style={{ background: heroBackground }}
       >
-        <div className="relative z-10 flex flex-col md:flex-row md:items-center justify-between gap-5 sm:gap-6">
-          <div className="flex items-center gap-3.5 sm:gap-5">
-            {/* Logo de la PyME */}
-            <div className="h-16 w-16 sm:h-22 sm:w-22 shrink-0 rounded-2xl overflow-hidden border-2 border-white/20 bg-white/10 backdrop-blur-md p-1 shadow-md">
-              {currentPyme.logoUrl ? (
-                <img
-                  src={currentPyme.logoUrl}
-                  alt={currentPyme.businessName}
-                  className="h-full w-full rounded-xl object-cover"
-                />
-              ) : (
-                <div
-                  className="flex h-full w-full items-center justify-center font-black text-xl sm:text-2xl text-white rounded-xl"
-                  style={{ backgroundColor: currentPyme.accentColor }}
-                >
-                  {currentPyme.businessName.slice(0, 2).toUpperCase()}
-                </div>
-              )}
+        {/* Decoración ambiental */}
+        <div className="pointer-events-none absolute -right-16 -top-16 h-64 w-64 rounded-full bg-white/10 blur-3xl" />
+        <div
+          className="pointer-events-none absolute -bottom-20 left-1/3 h-56 w-56 rounded-full blur-3xl opacity-30"
+          style={{ backgroundColor: brandSecondary }}
+        />
+
+        <div className="relative z-10 flex flex-col lg:flex-row lg:items-center justify-between gap-6">
+          <div className="space-y-4 max-w-2xl">
+            {/* Sellos superiores */}
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="inline-flex items-center gap-1.5 rounded-full bg-white/15 px-3 py-1 text-[11px] font-bold backdrop-blur-md border border-white/20">
+                <BadgeCheck className="h-3.5 w-3.5 text-emerald-300" />
+                Tienda Oficial · RUT {currentPyme.rutEmpresa}
+              </span>
+
+              <span className="inline-flex items-center gap-1 rounded-full bg-amber-400/20 px-3 py-1 text-[11px] font-bold text-amber-200 border border-amber-300/25">
+                <Star className="h-3.5 w-3.5 fill-amber-300 text-amber-300" />
+                {storeGlobalRating.avg} ({storeGlobalRating.count} reseñas verificadas)
+              </span>
+
+              <span className="inline-flex items-center gap-1 rounded-full bg-emerald-500/20 px-3 py-1 text-[11px] font-bold text-emerald-200 border border-emerald-400/25">
+                <ReceiptText className="h-3.5 w-3.5" />
+                Emisor DTE SII
+              </span>
             </div>
 
-            <div>
-              <div className="inline-flex items-center gap-2 rounded-full bg-white/20 px-3 py-0.5 text-[11px] sm:text-xs font-semibold backdrop-blur-xs">
-                <span>Vitrina Oficial</span>
-                <span>•</span>
-                <span>{currentPyme.city}</span>
+            <div className="flex items-center gap-4">
+              <div className="h-16 w-16 sm:h-20 sm:w-20 shrink-0 rounded-2xl overflow-hidden border-2 border-white/25 bg-white/10 backdrop-blur-md p-1 shadow-lg">
+                {currentPyme.logoUrl ? (
+                  <img
+                    src={currentPyme.logoUrl}
+                    alt={currentPyme.businessName}
+                    className="h-full w-full rounded-xl object-cover"
+                  />
+                ) : (
+                  <div
+                    className="flex h-full w-full items-center justify-center font-black text-xl text-white rounded-xl"
+                    style={{ backgroundColor: currentPyme.accentColor }}
+                  >
+                    {currentPyme.businessName.slice(0, 2).toUpperCase()}
+                  </div>
+                )}
               </div>
-              <h1 className="mt-1.5 text-xl sm:text-3xl font-extrabold tracking-tight">
-                {currentPyme.businessName}
-              </h1>
-              <p className="mt-1 text-xs sm:text-sm text-white/80 max-w-xl line-clamp-2">
-                {currentPyme.rubro}
-              </p>
+
+              <div>
+                <h1 className="text-2xl sm:text-4xl font-black tracking-tight leading-tight">
+                  {currentPyme.businessName}
+                </h1>
+                <p className="mt-1 text-xs sm:text-sm text-white/90 font-medium">
+                  {currentPyme.rubro} · {currentPyme.city}
+                </p>
+                {currentPyme.slogan && (
+                  <p className="mt-1 text-xs sm:text-sm text-white/80 italic">
+                    "{currentPyme.slogan}"
+                  </p>
+                )}
+              </div>
             </div>
+
+            <p className="text-xs sm:text-sm text-white/80 flex items-center gap-2">
+              <Truck className="h-4 w-4 text-emerald-300 shrink-0" />
+              <span>
+                {currentPyme.dispatchInfo ||
+                  `Retiro gratis en nuestra sede de ${currentPyme.city} y despacho rápido garantizado.`}
+              </span>
+            </p>
           </div>
 
-          {/* Acceso Rápido a Sede y Encargado */}
-          <div className="flex flex-col sm:flex-row md:flex-col gap-2 shrink-0 pt-2 sm:pt-0">
-            <button
-              onClick={() => setActiveTab('branch')}
-              className="inline-flex items-center justify-center gap-2 rounded-xl bg-white/15 px-3.5 py-2 text-xs font-semibold text-white backdrop-blur-xs hover:bg-white/25 transition text-left"
-            >
-              <MapPin className="h-4 w-4 text-white shrink-0" />
-              <span className="truncate">Sede: {currentPyme.address.split(',')[0]}</span>
-            </button>
-
+          {/* Botones de Conversión Directa */}
+          <div className="flex flex-col sm:flex-row lg:flex-col gap-2.5 shrink-0">
             {currentPyme.branchManagerPhone && (
               <a
                 href={`https://wa.me/${cleanPhoneForWhatsApp(
                   currentPyme.branchManagerPhone
                 )}?text=${encodeURIComponent(
-                  `Hola, me comunico desde la vitrina online de ${currentPyme.businessName} para una consulta.`
+                  `Hola ${currentPyme.branchManagerName}, vi el catálogo online de ${currentPyme.businessName} y quisiera consultar por disponibilidad.`
                 )}`}
                 target="_blank"
-                rel="noreferrer"
-                className="inline-flex items-center justify-center gap-2 rounded-xl bg-emerald-600 px-3.5 py-2 text-xs font-bold text-white shadow-sm hover:bg-emerald-500 transition"
+                rel="noopener noreferrer"
+                onClick={() =>
+                  trackConversionEvent(
+                    'whatsapp_lead',
+                    currentPyme.businessName,
+                    'Contacto WhatsApp desde portada'
+                  )
+                }
+                className="inline-flex items-center justify-center gap-2 rounded-2xl bg-emerald-500 hover:bg-emerald-400 px-5 py-3 text-xs font-extrabold text-slate-950 shadow-lg shadow-emerald-950/30 transition"
               >
-                <MessageCircle className="h-4 w-4 shrink-0" />
-                <span>WhatsApp: {currentPyme.branchManagerName.split(' ')[0]}</span>
+                <MessageCircle className="h-4 w-4" />
+                <span>Comprar o Consultar por WhatsApp</span>
               </a>
             )}
+
+            <button
+              onClick={() => setActiveTab(activeTab === 'branch' ? 'catalog' : 'branch')}
+              className="inline-flex items-center justify-center gap-2 rounded-2xl bg-white/15 hover:bg-white/25 border border-white/20 px-5 py-2.5 text-xs font-bold text-white backdrop-blur-md transition cursor-pointer"
+            >
+              <MapPin className="h-4 w-4 text-amber-300 shrink-0" />
+              <span>
+                {activeTab === 'branch'
+                  ? 'Volver al Catálogo de Ofertas'
+                  : `Ver Sede y Mapa (${currentPyme.city})`}
+              </span>
+            </button>
           </div>
         </div>
-      </div>
+      </section>
 
-      {/* Navegación de la Vitrina para Clientes con scroll horizontal en móviles */}
+      {/* =====================================================================
+          SELLO DE GARANTÍAS COMERCIALES Y LEGALES ( CONVERSIÓN + CONFIANZA )
+         ===================================================================== */}
+      <section className="grid grid-cols-2 lg:grid-cols-4 gap-2.5 sm:gap-3.5">
+        <div className="flex items-start gap-2.5 rounded-2xl border border-slate-200/90 bg-white p-3.5 shadow-2xs dark:border-slate-800 dark:bg-slate-900">
+          <div
+            className="rounded-xl p-2 text-white shrink-0"
+            style={{ backgroundColor: brandPrimary }}
+          >
+            <ReceiptText className="h-4 w-4" />
+          </div>
+          <div>
+            <p className="text-xs font-extrabold text-slate-900 dark:text-white">Boleta o Factura SII</p>
+            <p className="text-[11px] text-slate-500 dark:text-slate-400">IVA 19% transparente incluido</p>
+          </div>
+        </div>
+
+        <div className="flex items-start gap-2.5 rounded-2xl border border-slate-200/90 bg-white p-3.5 shadow-2xs dark:border-slate-800 dark:bg-slate-900">
+          <div className="rounded-xl bg-emerald-50 p-2 text-emerald-600 dark:bg-emerald-950/70 dark:text-emerald-400 shrink-0">
+            <ShieldCheck className="h-4 w-4" />
+          </div>
+          <div>
+            <p className="text-xs font-extrabold text-slate-900 dark:text-white">Garantía Legal 6 Meses</p>
+            <p className="text-[11px] text-slate-500 dark:text-slate-400">Cambio o devolución Ley 21.398</p>
+          </div>
+        </div>
+
+        <div className="flex items-start gap-2.5 rounded-2xl border border-slate-200/90 bg-white p-3.5 shadow-2xs dark:border-slate-800 dark:bg-slate-900">
+          <div className="rounded-xl bg-amber-50 p-2 text-amber-600 dark:bg-amber-950/70 dark:text-amber-400 shrink-0">
+            <RotateCcw className="h-4 w-4" />
+          </div>
+          <div>
+            <p className="text-xs font-extrabold text-slate-900 dark:text-white">Derecho a Retracto</p>
+            <p className="text-[11px] text-slate-500 dark:text-slate-400">10 días corridos (Art. 3 bis)</p>
+          </div>
+        </div>
+
+        <div className="flex items-start gap-2.5 rounded-2xl border border-slate-200/90 bg-white p-3.5 shadow-2xs dark:border-slate-800 dark:bg-slate-900">
+          <div className="rounded-xl bg-violet-50 p-2 text-violet-600 dark:bg-violet-950/70 dark:text-violet-400 shrink-0">
+            <Truck className="h-4 w-4" />
+          </div>
+          <div>
+            <p className="text-xs font-extrabold text-slate-900 dark:text-white">Stock 100% Real</p>
+            <p className="text-[11px] text-slate-500 dark:text-slate-400">Retiro sin costo en sucursal</p>
+          </div>
+        </div>
+      </section>
+
+      {/* Pestañas de Navegación con el Color Propio de la PyME */}
       <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-200 pb-3 dark:border-slate-800">
         <div className="flex items-center gap-2 overflow-x-auto no-scrollbar w-full sm:w-auto">
           <button
             onClick={() => setActiveTab('catalog')}
-            className={`inline-flex shrink-0 items-center gap-2 rounded-xl px-4 py-2 text-xs font-bold transition ${
+            className={`inline-flex shrink-0 items-center gap-2 rounded-xl px-4 py-2.5 text-xs font-bold transition cursor-pointer ${
               activeTab === 'catalog'
-                ? 'bg-slate-900 text-white shadow-sm dark:bg-slate-800 dark:border dark:border-slate-700'
+                ? 'text-white shadow-sm'
                 : 'bg-white text-slate-700 border border-slate-200 hover:bg-slate-50 dark:bg-slate-900 dark:border-slate-800 dark:text-slate-300 dark:hover:bg-slate-800'
             }`}
+            style={activeTab === 'catalog' ? { backgroundColor: brandPrimary } : undefined}
           >
-            <ShoppingBag className="h-4 w-4" />
-            Catálogo y Productos ({pymeProducts.filter((p) => p.active).length})
+            <Sparkles className="h-4 w-4 text-amber-300" />
+            Catálogo & Ofertas ({pymeProducts.filter((p) => p.active).length})
           </button>
 
           <button
             onClick={() => setActiveTab('branch')}
-            className={`inline-flex shrink-0 items-center gap-2 rounded-xl px-4 py-2 text-xs font-bold transition ${
+            className={`inline-flex shrink-0 items-center gap-2 rounded-xl px-4 py-2.5 text-xs font-bold transition cursor-pointer ${
               activeTab === 'branch'
-                ? 'bg-slate-900 text-white shadow-sm dark:bg-slate-800 dark:border dark:border-slate-700'
+                ? 'text-white shadow-sm'
                 : 'bg-white text-slate-700 border border-slate-200 hover:bg-slate-50 dark:bg-slate-900 dark:border-slate-800 dark:text-slate-300 dark:hover:bg-slate-800'
             }`}
+            style={activeTab === 'branch' ? { backgroundColor: brandPrimary } : undefined}
           >
             <MapPin className="h-4 w-4" />
-            Nuestra Sede y Ubicación
+            Sede Física, Mapa y Datos Legales
           </button>
         </div>
 
         {totalCartCount > 0 && (
-          <div className="flex items-center gap-2 rounded-xl bg-indigo-50 px-3 py-1.5 text-xs font-bold text-indigo-700 dark:bg-indigo-950/70 dark:text-indigo-300 dark:border dark:border-indigo-800/60">
+          <a
+            href="#checkout-panel"
+            className="hidden sm:inline-flex items-center gap-2 rounded-xl bg-emerald-50 px-3.5 py-2 text-xs font-extrabold text-emerald-800 border border-emerald-200 dark:bg-emerald-950/70 dark:text-emerald-300 dark:border-emerald-800/60"
+          >
             <ShoppingCart className="h-4 w-4" />
-            <span>{totalCartCount} en carrito</span>
+            <span>{totalCartCount} prod.</span>
             <span>•</span>
             <span>{formatCLP(totalAmount)}</span>
-          </div>
+          </a>
         )}
       </div>
 
-      {/* PESTAÑA 1: CATÁLOGO DE PRODUCTOS ORIENTADO A CLIENTES */}
+      {/* =====================================================================
+          PESTAÑA 1: CATÁLOGO DE ALTA CONVERSIÓN + CARRITO CON DTE
+         ===================================================================== */}
       {activeTab === 'catalog' && (
         <div className="space-y-6">
-          {/* Filtros por Categoría y Buscador */}
-          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+          {/* Barra de Categorías, Buscador y Ordenamiento */}
+          <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
             <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar py-1">
               <button
                 onClick={() => setSelectedCat('ALL')}
-                className={`shrink-0 rounded-xl px-3.5 py-1.5 text-xs font-bold transition ${
-                  selectedCat === 'ALL'
-                    ? 'bg-slate-900 text-white shadow-sm dark:bg-slate-800 dark:border dark:border-slate-700'
+                className={`shrink-0 rounded-xl px-3.5 py-2 text-xs font-bold transition cursor-pointer ${selectedCat === 'ALL'
+                    ? 'bg-slate-900 text-white shadow-xs dark:bg-slate-800 dark:border dark:border-slate-700'
                     : 'bg-white text-slate-700 border border-slate-200 hover:bg-slate-50 dark:bg-slate-900 dark:border-slate-800 dark:text-slate-300 dark:hover:bg-slate-800'
-                }`}
+                  }`}
               >
-                Todos ({pymeProducts.length})
+                Todos ({pymeProducts.filter((p) => p.active).length})
               </button>
 
               {pymeCategories.map((cat) => (
                 <button
                   key={cat.id}
                   onClick={() => setSelectedCat(cat.id)}
-                  className={`inline-flex shrink-0 items-center gap-1.5 rounded-xl px-3.5 py-1.5 text-xs font-bold transition ${
-                    selectedCat === cat.id
-                      ? 'text-white shadow-sm'
+                  className={`inline-flex shrink-0 items-center gap-1.5 rounded-xl px-3.5 py-2 text-xs font-bold transition cursor-pointer ${selectedCat === cat.id
+                      ? 'text-white shadow-xs'
                       : 'bg-white text-slate-700 border border-slate-200 hover:bg-slate-50 dark:bg-slate-900 dark:border-slate-800 dark:text-slate-300 dark:hover:bg-slate-800'
-                  }`}
+                    }`}
                   style={selectedCat === cat.id ? { backgroundColor: cat.color } : undefined}
                 >
                   <span
@@ -305,116 +561,165 @@ export const PublicCatalog: React.FC = () => {
               ))}
             </div>
 
-            <div className="relative w-full sm:w-72 shrink-0">
-              <Search className="pointer-events-none absolute left-3 top-2.5 h-4 w-4 text-slate-400" />
-              <input
-                type="text"
-                placeholder="Buscar por nombre o descripción..."
-                value={search}
-                onChange={(e) => setSearch(e.target.value)}
-                className="w-full rounded-xl border border-slate-300 bg-white pl-9 pr-3 py-2 text-xs focus:border-indigo-600 focus:outline-none dark:border-slate-700 dark:bg-slate-900 dark:text-white dark:placeholder-slate-500"
-              />
+            <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2.5 shrink-0">
+              <div className="relative flex-1 sm:w-64">
+                <Search className="pointer-events-none absolute left-3 top-2.5 h-4 w-4 text-slate-400" />
+                <input
+                  type="text"
+                  placeholder="Buscar producto o marca..."
+                  value={search}
+                  onChange={(e) => setSearch(e.target.value)}
+                  className="w-full rounded-xl border border-slate-300 bg-white pl-9 pr-3 py-2 text-xs focus:border-indigo-600 focus:outline-none dark:border-slate-700 dark:bg-slate-900 dark:text-white dark:placeholder-slate-500"
+                />
+              </div>
+
+              <div className="flex items-center gap-1.5 rounded-xl border border-slate-300 bg-white px-3 py-2 text-xs dark:border-slate-700 dark:bg-slate-900">
+                <ArrowUpDown className="h-3.5 w-3.5 text-slate-400 shrink-0" />
+                <select
+                  value={sortBy}
+                  onChange={(e) => setSortBy(e.target.value as SortOption)}
+                  className="bg-transparent font-semibold text-slate-700 dark:text-slate-200 outline-none cursor-pointer w-full"
+                >
+                  <option value="featured" className="dark:bg-slate-900">Destacados primero</option>
+                  <option value="discount" className="dark:bg-slate-900">Mayor descuento</option>
+                  <option value="price_asc" className="dark:bg-slate-900">Precio: menor a mayor</option>
+                  <option value="price_desc" className="dark:bg-slate-900">Precio: mayor a menor</option>
+                </select>
+              </div>
             </div>
           </div>
 
-          <div className="grid gap-6 lg:grid-cols-3">
-            {/* Grid de Productos para Clientes */}
-            <div className="grid gap-4 sm:grid-cols-2 lg:col-span-2">
+          <div className="grid gap-6 lg:grid-cols-12 items-start">
+            {/* GRILLA DE PRODUCTOS (8 COLUMNAS EN DESKTOP) */}
+            <div className="grid gap-4 sm:grid-cols-2 lg:col-span-8">
               {visibleProducts.length === 0 ? (
                 <div className="col-span-full rounded-3xl border border-dashed border-slate-300 bg-white p-12 text-center dark:border-slate-800 dark:bg-slate-900">
                   <ShoppingBag className="mx-auto h-10 w-10 text-slate-300 dark:text-slate-600" />
-                  <p className="mt-2 text-sm font-semibold text-slate-700 dark:text-slate-300">
-                    No se encontraron productos en esta categoría
+                  <p className="mt-2 text-sm font-bold text-slate-700 dark:text-slate-300">
+                    No encontramos productos con ese filtro
                   </p>
-                  <p className="text-xs text-slate-500 dark:text-slate-400">Prueba con otro término de búsqueda.</p>
+                  <button
+                    onClick={() => {
+                      setSelectedCat('ALL');
+                      setSearch('');
+                    }}
+                    className="mt-3 text-xs font-bold text-indigo-600 dark:text-indigo-400 underline cursor-pointer"
+                  >
+                    Ver todo el catálogo
+                  </button>
                 </div>
               ) : (
                 visibleProducts.map((prod) => {
                   const category = pymeCategories.find((c) => c.id === prod.categoryId);
                   const ratingInfo = getProductRatingInfo(prod.id);
                   const isAvailable = prod.stock > 0;
+                  const discountPct = getDiscountPercent(prod.price, prod.compareAtPrice);
+                  const prodTax = calculateChileanTax(prod.price);
+                  const qtyInCart = cart[prod.id] || 0;
 
                   return (
-                    <div
+                    <article
                       key={prod.id}
-                      className="group flex flex-col justify-between overflow-hidden rounded-3xl border border-slate-200 bg-white shadow-sm transition hover:shadow-md hover:border-slate-300 dark:border-slate-800 dark:bg-slate-900 dark:hover:border-slate-700"
+                      className={`group flex flex-col justify-between overflow-hidden ${cardRadiusClass} border bg-white shadow-xs transition-all duration-200 hover:-translate-y-0.5 hover:shadow-xl dark:bg-slate-900 ${
+                        cardStyle === 'bordered'
+                          ? 'border-2'
+                          : 'border-slate-200/90 hover:border-slate-300 dark:border-slate-800 dark:hover:border-slate-700'
+                      }`}
+                      style={
+                        cardStyle === 'bordered'
+                          ? { borderColor: `${brandPrimary}55` }
+                          : undefined
+                      }
                     >
                       <div>
-                        {/* Fotografía con Badges */}
+                        {/* Imagen y Etiquetas de Conversión */}
                         <div
                           onClick={() => setInspectingProduct(prod)}
-                          className="relative h-44 sm:h-48 w-full cursor-pointer overflow-hidden bg-slate-100 dark:bg-slate-800"
+                          className="relative h-48 sm:h-52 w-full cursor-pointer overflow-hidden bg-slate-100 dark:bg-slate-800"
                         >
                           <img
                             src={prod.imageUrl}
-                            alt={prod.name}
-                            className="h-full w-full object-cover transition duration-300 group-hover:scale-105"
+                            alt={`${prod.name} - ${currentPyme.businessName} en ${currentPyme.city}`}
+                            width={600}
+                            height={420}
+                            loading="lazy"
+                            decoding="async"
+                            className="h-full w-full object-cover transition duration-500 group-hover:scale-105"
                           />
 
-                          {category && (
-                            <span
-                              className="absolute top-3 left-3 rounded-full px-2.5 py-0.5 text-[11px] font-bold text-white shadow-sm"
-                              style={{ backgroundColor: category.color }}
-                            >
-                              {category.name}
-                            </span>
-                          )}
+                          {/* Badges Superiores Izquierdos */}
+                          <div className="absolute top-3 left-3 flex flex-wrap gap-1.5">
+                            {discountPct > 0 && (
+                              <span className="inline-flex items-center gap-1 rounded-full bg-rose-600 px-2.5 py-0.5 text-[11px] font-black text-white shadow-sm">
+                                <BadgePercent className="h-3 w-3" />-{discountPct}%
+                              </span>
+                            )}
 
-                          <span className="absolute bottom-3 right-3 rounded-lg bg-slate-900/80 px-2 py-0.5 text-[10px] font-mono text-white backdrop-blur-xs">
+                            {prod.featured && (
+                              <span className="inline-flex items-center gap-1 rounded-full bg-amber-400 px-2.5 py-0.5 text-[11px] font-black text-slate-950 shadow-sm">
+                                <Flame className="h-3 w-3 fill-slate-950" /> Más Vendido
+                              </span>
+                            )}
+
+                            {category && !prod.featured && (
+                              <span
+                                className="rounded-full px-2.5 py-0.5 text-[11px] font-bold text-white shadow-sm"
+                                style={{ backgroundColor: category.color }}
+                              >
+                                {category.name}
+                              </span>
+                            )}
+                          </div>
+
+                          <span className="absolute bottom-3 right-3 rounded-lg bg-slate-950/75 px-2 py-0.5 text-[10px] font-mono text-white backdrop-blur-xs">
                             {prod.sku}
                           </span>
                         </div>
 
-                        {/* Contenido Comercial */}
-                        <div className="p-4 space-y-2">
-                          <div className="flex items-center justify-between gap-1">
-                            {/* Calificación por Estrellas */}
-                            <div
+                        {/* Cuerpo de la Tarjeta */}
+                        <div className="p-4 sm:p-5 space-y-2.5">
+                          <div className="flex items-center justify-between gap-2">
+                            <button
+                              type="button"
                               onClick={() => setInspectingProduct(prod)}
                               className="flex items-center gap-1 cursor-pointer"
-                              title="Ver opiniones de otros clientes"
                             >
                               <div className="flex text-amber-400">
                                 {[1, 2, 3, 4, 5].map((s) => (
                                   <Star
                                     key={s}
-                                    className={`h-3.5 w-3.5 ${
-                                      s <= Math.round(ratingInfo.avg)
+                                    className={`h-3.5 w-3.5 ${s <= Math.round(ratingInfo.avg)
                                         ? 'fill-amber-400 text-amber-400'
                                         : 'text-slate-200 dark:text-slate-700'
-                                    }`}
+                                      }`}
                                   />
                                 ))}
                               </div>
                               <span className="text-xs font-bold text-slate-700 dark:text-slate-300">
                                 {ratingInfo.avg}
                               </span>
-                              <span className="text-[11px] text-slate-400">
-                                ({ratingInfo.count})
-                              </span>
-                            </div>
+                              <span className="text-[11px] text-slate-400">({ratingInfo.count})</span>
+                            </button>
 
-                            {/* Disponibilidad para el Cliente */}
                             <span
-                              className={`rounded-full px-2 py-0.5 text-[10px] font-bold ${
-                                isAvailable
+                              className={`rounded-full px-2.5 py-0.5 text-[10px] font-extrabold ${isAvailable
                                   ? prod.stock <= prod.minStock
-                                    ? 'bg-amber-100 text-amber-800 dark:bg-amber-950/70 dark:text-amber-300'
-                                    : 'bg-emerald-100 text-emerald-800 dark:bg-emerald-950/70 dark:text-emerald-300'
-                                  : 'bg-rose-100 text-rose-800 dark:bg-rose-950/70 dark:text-rose-300'
-                              }`}
+                                    ? 'bg-amber-100 text-amber-800 dark:bg-amber-950/80 dark:text-amber-300'
+                                    : 'bg-emerald-100 text-emerald-800 dark:bg-emerald-950/80 dark:text-emerald-300'
+                                  : 'bg-rose-100 text-rose-800 dark:bg-rose-950/80 dark:text-rose-300'
+                                }`}
                             >
                               {isAvailable
                                 ? prod.stock <= prod.minStock
-                                  ? 'Últimas unidades'
-                                  : 'En Stock'
-                                : 'Agotado'}
+                                  ? `¡Últimas ${prod.stock} un.!`
+                                  : `Stock: ${prod.stock} disp.`
+                                : 'Sin Stock'}
                             </span>
                           </div>
 
                           <h2
                             onClick={() => setInspectingProduct(prod)}
-                            className="font-bold text-slate-900 dark:text-white cursor-pointer hover:text-indigo-600 dark:hover:text-indigo-400 transition text-base"
+                            className="font-extrabold text-slate-900 dark:text-white cursor-pointer hover:text-indigo-600 dark:hover:text-indigo-400 transition text-base leading-snug"
                           >
                             {prod.name}
                           </h2>
@@ -423,92 +728,177 @@ export const PublicCatalog: React.FC = () => {
                             {prod.description}
                           </p>
 
-                          <div className="pt-1">
-                            <span className="text-xl font-extrabold text-slate-900 dark:text-white">
-                              {formatCLP(prod.price)}
-                            </span>
+                          {/* Bloque de Precio Comercial + Transparencia Tributaria */}
+                          <div className="pt-1.5">
+                            <div className="flex items-baseline gap-2">
+                              <span className="text-2xl font-black text-slate-900 dark:text-white tracking-tight">
+                                {formatCLP(prod.price)}
+                              </span>
+                              {prod.compareAtPrice && prod.compareAtPrice > prod.price && (
+                                <span className="text-xs font-semibold text-slate-400 line-through">
+                                  {formatCLP(prod.compareAtPrice)}
+                                </span>
+                              )}
+                            </div>
+                            <p className="text-[10px] text-slate-400 dark:text-slate-500 font-medium">
+                              IVA (19%) incluido · Neto {formatCLP(prodTax.net)} · Garantía{' '}
+                              {prod.warrantyMonths || 6} meses
+                            </p>
                           </div>
                         </div>
                       </div>
 
-                      {/* Botones de Acción */}
-                      <div className="border-t border-slate-100 bg-slate-50/50 p-3 flex items-center justify-between gap-2 dark:border-slate-800 dark:bg-slate-900/50">
+                      {/* Pie de Tarjeta orientando a Acción Rápida */}
+                      <div className="border-t border-slate-100 bg-slate-50/70 px-4 py-3 flex items-center justify-between gap-2 dark:border-slate-800 dark:bg-slate-900/60">
                         <button
                           onClick={() => setInspectingProduct(prod)}
-                          className="text-xs font-semibold text-slate-600 hover:text-indigo-600 dark:text-slate-400 dark:hover:text-indigo-400 transition"
+                          className="text-xs font-bold text-slate-600 hover:text-indigo-600 dark:text-slate-400 dark:hover:text-indigo-400 transition cursor-pointer"
                         >
-                          Ver Detalles & Reseñas
+                          Ficha & Opiniones
                         </button>
 
-                        <button
-                          onClick={() => addToCart(prod.id, prod.stock)}
-                          disabled={!isAvailable}
-                          className="inline-flex items-center gap-1.5 rounded-xl px-4 py-2 text-xs font-bold text-white shadow-sm transition hover:opacity-90 disabled:bg-slate-300 dark:disabled:bg-slate-800 dark:disabled:text-slate-600 disabled:cursor-not-allowed"
-                          style={isAvailable ? { backgroundColor: currentPyme.accentColor } : undefined}
-                        >
-                          <ShoppingBag className="h-3.5 w-3.5" />
-                          <span>Agregar</span>
-                        </button>
+                        {qtyInCart > 0 ? (
+                          <div
+                            className="inline-flex items-center gap-2 rounded-xl px-2.5 py-1.5 text-white shadow-xs"
+                            style={{ backgroundColor: brandPrimary }}
+                          >
+                            <button
+                              onClick={() => removeFromCart(prod.id)}
+                              className="rounded-lg p-1 hover:bg-white/15 transition cursor-pointer"
+                            >
+                              <Minus className="h-3.5 w-3.5" />
+                            </button>
+                            <span className="text-xs font-black min-w-5 text-center">{qtyInCart}</span>
+                            <button
+                              onClick={() => addToCart(prod.id, prod.stock)}
+                              disabled={qtyInCart >= prod.stock}
+                              className="rounded-lg p-1 hover:bg-white/15 disabled:opacity-40 transition cursor-pointer"
+                            >
+                              <Plus className="h-3.5 w-3.5" />
+                            </button>
+                          </div>
+                        ) : (
+                          <button
+                            onClick={() => addToCart(prod.id, prod.stock)}
+                            disabled={!isAvailable}
+                            className="inline-flex items-center gap-1.5 rounded-xl px-4 py-2 text-xs font-extrabold text-white shadow-sm transition hover:opacity-95 active:scale-98 disabled:bg-slate-300 dark:disabled:bg-slate-800 dark:disabled:text-slate-600 disabled:cursor-not-allowed cursor-pointer"
+                            style={
+                              isAvailable ? { backgroundColor: currentPyme.accentColor } : undefined
+                            }
+                          >
+                            <ShoppingCart className="h-3.5 w-3.5" />
+                            <span>Agregar</span>
+                          </button>
+                        )}
                       </div>
-                    </div>
+                    </article>
                   );
                 })
               )}
             </div>
 
-            {/* Carrito de Compra y Medios de Pago */}
-            <div className="h-fit space-y-4 rounded-3xl border border-slate-200 bg-white p-5 shadow-sm dark:border-slate-800 dark:bg-slate-900">
+            {/* ===============================================================
+                PANEL DE CHECKOUT CON EMISIÓN DTE (BOLETA / FACTURA SII)
+               =============================================================== */}
+            <aside
+              id="checkout-panel"
+              className="lg:col-span-4 lg:sticky lg:top-20 space-y-4 rounded-3xl border border-slate-200 bg-white p-5 shadow-md dark:border-slate-800 dark:bg-slate-900"
+            >
               <div className="flex items-center justify-between border-b border-slate-100 pb-3 dark:border-slate-800">
                 <div className="flex items-center gap-2">
-                  <ShoppingCart className="h-5 w-5 text-slate-700 dark:text-slate-300" />
-                  <h2 className="text-base font-bold text-slate-900 dark:text-white">Tu Pedido</h2>
+                  <div
+                    className="rounded-xl p-2 text-white"
+                    style={{ backgroundColor: brandPrimary }}
+                  >
+                    <ShoppingCart className="h-4 w-4" />
+                  </div>
+                  <div>
+                    <h2 className="text-sm font-extrabold text-slate-900 dark:text-white">
+                      Resumen de Compra
+                    </h2>
+                    <p className="text-[10px] text-slate-500 dark:text-slate-400">
+                      Proveedor: {currentPyme.razonSocial}
+                    </p>
+                  </div>
                 </div>
                 {cartItems.length > 0 && (
                   <button
                     onClick={() => setCart({})}
-                    className="text-xs font-semibold text-slate-400 hover:text-rose-600 dark:hover:text-rose-400"
+                    className="text-xs font-bold text-slate-400 hover:text-rose-600 dark:hover:text-rose-400 cursor-pointer"
                   >
                     Vaciar
                   </button>
                 )}
               </div>
 
-              {orderConfirmed && (
-                <div className="rounded-2xl bg-emerald-50 p-3.5 text-xs text-emerald-900 border border-emerald-200 dark:bg-emerald-950/60 dark:text-emerald-200 dark:border-emerald-800/60">
+              {/* COMPROBANTE DTE EMITIDO TRAS COMPRAR */}
+              {confirmedOrder && (
+                <div className="rounded-2xl bg-emerald-50/90 p-4 text-xs text-emerald-950 border border-emerald-200 space-y-2.5 dark:bg-emerald-950/50 dark:text-emerald-100 dark:border-emerald-800/70 animate-in fade-in">
                   <div className="flex items-start gap-2">
-                    <CheckCircle2 className="mt-0.5 h-4 w-4 shrink-0 text-emerald-600 dark:text-emerald-400" />
+                    <CheckCircle2 className="mt-0.5 h-5 w-5 shrink-0 text-emerald-600 dark:text-emerald-400" />
                     <div>
-                      <p className="font-bold">¡Pedido recibido con éxito!</p>
-                      <p className="mt-0.5 text-[11px] text-emerald-700 dark:text-emerald-300">
-                        El stock fue descontado y se notificó a{' '}
-                        <strong>{currentPyme.branchManagerName}</strong>.
+                      <p className="font-extrabold text-sm">¡Compra Confirmada y DTE Emitido!</p>
+                      <p className="text-[11px] text-emerald-800 dark:text-emerald-300">
+                        {confirmedOrder.taxDocumentType === 'FACTURA'
+                          ? 'Factura Electrónica SII'
+                          : 'Boleta Electrónica SII'}{' '}
+                        Folio <strong>{confirmedOrder.folioSii}</strong>
                       </p>
+                    </div>
+                  </div>
+                  <div className="rounded-xl bg-white/80 dark:bg-slate-900/70 p-2.5 font-mono text-[11px] space-y-1 border border-emerald-200/60 dark:border-emerald-800/60">
+                    <div className="flex justify-between">
+                      <span>Emisor RUT:</span>
+                      <span>{confirmedOrder.pymeRut}</span>
+                    </div>
+                    <div className="flex justify-between">
+                      <span>Monto Neto:</span>
+                      <span>{formatCLP(confirmedOrder.netAmount)}</span>
+                    </div>
+                    <div className="flex justify-between">
+                      <span>IVA (19%):</span>
+                      <span>{formatCLP(confirmedOrder.ivaAmount)}</span>
+                    </div>
+                    <div className="flex justify-between font-bold border-t border-emerald-200 dark:border-slate-700 pt-1">
+                      <span>Total Pagado:</span>
+                      <span>{formatCLP(confirmedOrder.totalAmount)}</span>
                     </div>
                   </div>
                 </div>
               )}
 
               {cartItems.length === 0 ? (
-                <div className="py-6 text-center text-xs text-slate-400 dark:text-slate-500">
-                  <ShoppingCart className="mx-auto h-8 w-8 text-slate-200 dark:text-slate-700 mb-1" />
-                  Selecciona productos para armar tu pedido.
+                <div className="py-8 text-center text-xs text-slate-400 dark:text-slate-500">
+                  <ShoppingBag className="mx-auto h-9 w-9 text-slate-200 dark:text-slate-700 mb-2" />
+                  <p className="font-semibold text-slate-600 dark:text-slate-400">
+                    Tu bolsa de compras está vacía
+                  </p>
+                  <p className="mt-0.5 text-[11px]">
+                    Agrega productos para calcular Neto, IVA y documento tributario.
+                  </p>
                 </div>
               ) : (
-                <div className="space-y-3">
-                  <div className="divide-y divide-slate-100 dark:divide-slate-800">
+                <div className="space-y-4">
+                  {/* Lista de ítems */}
+                  <div className="divide-y divide-slate-100 dark:divide-slate-800 max-h-56 overflow-y-auto pr-1">
                     {cartItems.map(({ product, quantity }) => (
-                      <div key={product.id} className="py-2.5 flex items-center justify-between gap-2 text-xs">
+                      <div
+                        key={product.id}
+                        className="py-2.5 flex items-center justify-between gap-2 text-xs"
+                      >
                         <div className="flex-1 min-w-0">
-                          <p className="font-bold text-slate-900 dark:text-white truncate">{product.name}</p>
-                          <p className="text-[11px] text-slate-500 dark:text-slate-400 font-medium">
+                          <p className="font-bold text-slate-900 dark:text-white truncate">
+                            {product.name}
+                          </p>
+                          <p className="text-[11px] text-slate-500 dark:text-slate-400">
                             {formatCLP(product.price)} c/u
                           </p>
                         </div>
 
-                        <div className="flex items-center gap-1.5 shrink-0">
+                        <div className="flex items-center gap-1 shrink-0">
                           <button
                             onClick={() => removeFromCart(product.id)}
-                            className="h-6 w-6 rounded-lg bg-slate-100 font-bold text-slate-700 hover:bg-slate-200 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700"
+                            className="h-6 w-6 rounded-lg bg-slate-100 font-bold text-slate-700 hover:bg-slate-200 dark:bg-slate-800 dark:text-slate-200 cursor-pointer"
                           >
                             -
                           </button>
@@ -517,7 +907,7 @@ export const PublicCatalog: React.FC = () => {
                           </span>
                           <button
                             onClick={() => addToCart(product.id, product.stock)}
-                            className="h-6 w-6 rounded-lg bg-slate-100 font-bold text-slate-700 hover:bg-slate-200 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700"
+                            className="h-6 w-6 rounded-lg bg-slate-100 font-bold text-slate-700 hover:bg-slate-200 dark:bg-slate-800 dark:text-slate-200 cursor-pointer"
                           >
                             +
                           </button>
@@ -530,202 +920,379 @@ export const PublicCatalog: React.FC = () => {
                     ))}
                   </div>
 
-                  <div className="border-t border-slate-200 pt-3 flex items-center justify-between text-base font-extrabold text-slate-900 dark:border-slate-800 dark:text-white">
-                    <span>Total a Pagar</span>
-                    <span>{formatCLP(totalAmount)}</span>
-                  </div>
-                </div>
-              )}
-
-              {/* Medios de Pago Aceptados por esta PyME */}
-              <div className="space-y-2 pt-2 border-t border-slate-100 dark:border-slate-800">
-                <p className="flex items-center gap-1.5 text-xs font-bold text-slate-700 dark:text-slate-300">
-                  <CreditCard className="h-4 w-4" />
-                  Medios de Pago Habilitados
-                </p>
-
-                {enabledPayments.length === 0 ? (
-                  <p className="text-xs text-slate-400 dark:text-slate-500">Coordinación de pago directa con la tienda.</p>
-                ) : (
-                  enabledPayments.map((pm) => (
-                    <label
-                      key={pm.id}
-                      className={`block cursor-pointer rounded-2xl border p-2.5 text-xs transition ${
-                        selectedPaymentId === pm.id
-                          ? 'border-indigo-600 bg-indigo-50/50 dark:border-indigo-500 dark:bg-indigo-950/40'
-                          : 'border-slate-200 hover:bg-slate-50 dark:border-slate-800 dark:hover:bg-slate-800/60'
-                      }`}
-                    >
-                      <div className="flex items-center gap-2 font-bold text-slate-900 dark:text-white">
-                        <input
-                          type="radio"
-                          name="paymentMethod"
-                          checked={selectedPaymentId === pm.id}
-                          onChange={() => setSelectedPaymentId(pm.id)}
-                        />
-                        {pm.name}
-                      </div>
-                      <p className="mt-1 pl-5 text-[11px] text-slate-500 dark:text-slate-400 leading-relaxed">
-                        {pm.instructions}
-                      </p>
-                    </label>
-                  ))
-                )}
-              </div>
-
-              <button
-                onClick={handleCheckout}
-                disabled={cartItems.length === 0}
-                className="w-full rounded-xl bg-slate-900 py-3 text-xs font-bold text-white shadow-sm hover:bg-slate-800 transition disabled:bg-slate-200 disabled:text-slate-400 dark:bg-indigo-600 dark:hover:bg-indigo-700 dark:disabled:bg-slate-800 dark:disabled:text-slate-600"
-              >
-                Confirmar Compra
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
-
-      {/* PESTAÑA 2: SEDE FÍSICA, CONTACTO DEL ENCARGADO Y MAPA INTERACTIVO */}
-      {activeTab === 'branch' && (
-        <div className="space-y-6">
-          <div className="grid gap-6 lg:grid-cols-3">
-            {/* Tarjeta de Encargado de Sede y Horarios */}
-            <div className="space-y-6">
-              <div className="rounded-3xl border border-slate-200 bg-white p-6 shadow-sm space-y-5 dark:border-slate-800 dark:bg-slate-900">
-                <div className="flex items-center gap-3 border-b border-slate-100 pb-4 dark:border-slate-800">
-                  <div className="h-12 w-12 rounded-2xl bg-indigo-50 text-indigo-700 flex items-center justify-center font-bold text-lg dark:bg-indigo-950/70 dark:text-indigo-400">
-                    <UserCheck className="h-6 w-6" />
-                  </div>
-                  <div>
-                    <h3 className="font-bold text-slate-900 text-base dark:text-white">
-                      {currentPyme.branchManagerName}
-                    </h3>
-                    <p className="text-xs text-indigo-600 font-semibold dark:text-indigo-400">
-                      {currentPyme.branchManagerRole || 'Encargado(a) de Sede'}
-                    </p>
-                  </div>
-                </div>
-
-                <div className="space-y-3 text-xs text-slate-600 dark:text-slate-300">
-                  <div className="flex items-start gap-2.5">
-                    <MapPin className="h-4 w-4 text-slate-400 shrink-0 mt-0.5" />
-                    <div>
-                      <span className="font-bold text-slate-800 dark:text-slate-200 block">Dirección de Sede:</span>
-                      <span>{currentPyme.address}</span>
+                  {/* Ahorro Promocional */}
+                  {totalSavings > 0 && (
+                    <div className="rounded-xl bg-rose-50 dark:bg-rose-950/50 border border-rose-200/70 dark:border-rose-800/60 px-3 py-2 flex items-center justify-between text-xs font-bold text-rose-700 dark:text-rose-300">
+                      <span>¡Ahorro aplicado en ofertas!</span>
+                      <span>-{formatCLP(totalSavings)}</span>
                     </div>
-                  </div>
-
-                  <div className="flex items-start gap-2.5">
-                    <Clock className="h-4 w-4 text-slate-400 shrink-0 mt-0.5" />
-                    <div>
-                      <span className="font-bold text-slate-800 dark:text-slate-200 block">Horario de Atención:</span>
-                      <span>{currentPyme.branchHours}</span>
-                    </div>
-                  </div>
-
-                  <div className="flex items-start gap-2.5">
-                    <Phone className="h-4 w-4 text-slate-400 shrink-0 mt-0.5" />
-                    <div>
-                      <span className="font-bold text-slate-800 dark:text-slate-200 block">Teléfono Directo:</span>
-                      <span>{currentPyme.branchManagerPhone}</span>
-                    </div>
-                  </div>
-                </div>
-
-                {/* Botones de contacto directo */}
-                <div className="space-y-2 pt-2 border-t border-slate-100 dark:border-slate-800">
-                  {currentPyme.branchManagerPhone && (
-                    <a
-                      href={`https://wa.me/${cleanPhoneForWhatsApp(
-                        currentPyme.branchManagerPhone
-                      )}?text=${encodeURIComponent(
-                        `Hola ${currentPyme.branchManagerName}, me comunico desde la página web de ${currentPyme.businessName} para una consulta.`
-                      )}`}
-                      target="_blank"
-                      rel="noreferrer"
-                      className="flex w-full items-center justify-center gap-2 rounded-xl bg-emerald-600 py-2.5 text-xs font-bold text-white shadow-sm hover:bg-emerald-700 transition"
-                    >
-                      <MessageCircle className="h-4 w-4" />
-                      Contactar por WhatsApp
-                    </a>
                   )}
 
-                  <a
-                    href={`tel:${currentPyme.branchManagerPhone}`}
-                    className="flex w-full items-center justify-center gap-2 rounded-xl border border-slate-200 bg-white py-2.5 text-xs font-bold text-slate-700 hover:bg-slate-50 transition dark:border-slate-800 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700"
+                  {/* Desglose Tributario Chileno (Neto + IVA 19% = Total) */}
+                  <div className="rounded-2xl bg-slate-50 dark:bg-slate-800/60 p-3.5 space-y-1.5 text-xs border border-slate-200/70 dark:border-slate-700/70">
+                    <div className="flex justify-between text-slate-600 dark:text-slate-400">
+                      <span>Monto Neto</span>
+                      <span>{formatCLP(taxBreakdown.net)}</span>
+                    </div>
+                    <div className="flex justify-between text-slate-600 dark:text-slate-400">
+                      <span>IVA (19% SII)</span>
+                      <span>{formatCLP(taxBreakdown.iva)}</span>
+                    </div>
+                    <div className="flex justify-between text-slate-600 dark:text-slate-400">
+                      <span>Retiro en Sede ({currentPyme.city})</span>
+                      <span className="font-bold text-emerald-600 dark:text-emerald-400">GRATIS</span>
+                    </div>
+                    <div className="border-t border-slate-200 dark:border-slate-700 pt-2 flex items-center justify-between text-base font-black text-slate-900 dark:text-white">
+                      <span>Total a Pagar</span>
+                      <span>{formatCLP(taxBreakdown.total)}</span>
+                    </div>
+                  </div>
+
+                  {/* Selector Documento Tributario SII */}
+                  <div className="space-y-2.5 pt-1">
+                    <label className="block text-xs font-bold text-slate-700 dark:text-slate-300">
+                      Documento Tributario Electrónico (SII)
+                    </label>
+                    <div className="grid grid-cols-2 gap-2 rounded-xl bg-slate-100 dark:bg-slate-800 p-1">
+                      <button
+                        type="button"
+                        onClick={() => setTaxDocType('BOLETA')}
+                        className={`rounded-lg py-1.5 text-xs font-bold transition cursor-pointer ${taxDocType === 'BOLETA'
+                            ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-white shadow-2xs'
+                            : 'text-slate-500 dark:text-slate-400'
+                          }`}
+                      >
+                        Boleta Electrónica
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setTaxDocType('FACTURA')}
+                        className={`rounded-lg py-1.5 text-xs font-bold transition cursor-pointer ${taxDocType === 'FACTURA'
+                            ? 'bg-white dark:bg-slate-900 text-indigo-700 dark:text-indigo-400 shadow-2xs'
+                            : 'text-slate-500 dark:text-slate-400'
+                          }`}
+                      >
+                        Factura Empresa
+                      </button>
+                    </div>
+
+                    {taxDocType === 'FACTURA' && (
+                      <div className="space-y-2 rounded-2xl border border-indigo-200 dark:border-indigo-900/70 bg-indigo-50/40 dark:bg-indigo-950/30 p-3">
+                        <input
+                          type="text"
+                          placeholder="RUT Empresa Receptora (Ej: 76.998.120-9)"
+                          maxLength={12}
+                          value={buyerRut}
+                          onChange={(e) => setBuyerRut(formatChileanRut(e.target.value))}
+                          className="w-full rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 px-3 py-1.5 text-xs font-mono dark:text-white"
+                        />
+                        <input
+                          type="text"
+                          placeholder="Razón Social Receptora"
+                          value={buyerRazonSocial}
+                          onChange={(e) => setBuyerRazonSocial(e.target.value)}
+                          className="w-full rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 px-3 py-1.5 text-xs dark:text-white"
+                        />
+                        <input
+                          type="text"
+                          placeholder="Giro Comercial SII"
+                          value={buyerGiro}
+                          onChange={(e) => setBuyerGiro(e.target.value)}
+                          className="w-full rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 px-3 py-1.5 text-xs dark:text-white"
+                        />
+                      </div>
+                    )}
+                  </div>
+
+                  {/* Datos del Comprador si no ha iniciado sesión */}
+                  {!currentUser && (
+                    <div className="space-y-2 pt-1 border-t border-slate-100 dark:border-slate-800">
+                      <p className="text-xs font-bold text-slate-700 dark:text-slate-300">
+                        Datos para envío de comprobante
+                      </p>
+                      <input
+                        type="text"
+                        placeholder="Tu Nombre y Apellido *"
+                        value={guestName}
+                        onChange={(e) => setGuestName(e.target.value)}
+                        className="w-full rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 px-3 py-2 text-xs dark:text-white"
+                      />
+                      <input
+                        type="email"
+                        placeholder="Correo para recibir tu Boleta/Factura *"
+                        value={guestEmail}
+                        onChange={(e) => setGuestEmail(e.target.value)}
+                        className="w-full rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 px-3 py-2 text-xs dark:text-white"
+                      />
+                    </div>
+                  )}
+
+                  {/* Medios de Pago */}
+                  <div className="space-y-2 pt-2 border-t border-slate-100 dark:border-slate-800">
+                    <p className="flex items-center gap-1.5 text-xs font-bold text-slate-700 dark:text-slate-300">
+                      <CreditCard className="h-4 w-4" />
+                      Medio de Pago Autorizado
+                    </p>
+
+                    {enabledPayments.map((pm, idx) => {
+                      const isChecked = selectedPaymentId
+                        ? selectedPaymentId === pm.id
+                        : idx === 0;
+                      return (
+                        <label
+                          key={pm.id}
+                          className={`block cursor-pointer rounded-2xl border p-2.5 text-xs transition ${isChecked
+                              ? 'border-indigo-600 bg-indigo-50/50 dark:border-indigo-500 dark:bg-indigo-950/40'
+                              : 'border-slate-200 hover:bg-slate-50 dark:border-slate-800 dark:hover:bg-slate-800/60'
+                            }`}
+                        >
+                          <div className="flex items-center gap-2 font-bold text-slate-900 dark:text-white">
+                            <input
+                              type="radio"
+                              name="paymentMethod"
+                              checked={isChecked}
+                              onChange={() => setSelectedPaymentId(pm.id)}
+                            />
+                            <span>{pm.name}</span>
+                          </div>
+                          <p className="mt-1 pl-5 text-[11px] text-slate-500 dark:text-slate-400 leading-relaxed">
+                            {pm.instructions}
+                          </p>
+                        </label>
+                      );
+                    })}
+                  </div>
+
+                  {/* Aceptación Contractual DS N° 6 Comercio Electrónico */}
+                  <label className="flex items-start gap-2 text-[11px] text-slate-600 dark:text-slate-400 cursor-pointer pt-1">
+                    <input
+                      type="checkbox"
+                      checked={acceptedCheckoutTerms}
+                      onChange={(e) => setAcceptedCheckoutTerms(e.target.checked)}
+                      className="mt-0.5 rounded border-slate-300 text-indigo-600"
+                    />
+                    <span>
+                      He leído y acepto los{' '}
+                      <button
+                        type="button"
+                        onClick={() => openLegalModal('terms')}
+                        className="font-bold text-indigo-600 dark:text-indigo-400 underline"
+                      >
+                        Términos de Contratación
+                      </button>{' '}
+                      y condiciones de despacho/retiro informadas según DS N° 6.
+                    </span>
+                  </label>
+
+                  {checkoutError && (
+                    <div className="rounded-xl bg-rose-50 dark:bg-rose-950/60 border border-rose-200 dark:border-rose-800 p-2.5 text-xs font-semibold text-rose-700 dark:text-rose-200">
+                      {checkoutError}
+                    </div>
+                  )}
+
+                  <button
+                    onClick={handleCheckout}
+                    className="w-full rounded-2xl py-3.5 text-xs font-black text-white shadow-md transition hover:opacity-95 cursor-pointer"
+                    style={{
+                      background: `linear-gradient(135deg, ${brandPrimary}, ${brandSecondary})`,
+                    }}
                   >
-                    <Phone className="h-4 w-4" />
-                    Llamar al Encargado
-                  </a>
+                    Confirmar Compra · {formatCLP(totalAmount)}
+                  </button>
                 </div>
-              </div>
+              )}
+            </aside>
+          </div>
+        </div>
+      )}
 
-              {/* Tarjeta de Información Corporativa */}
-              <div className="rounded-3xl border border-slate-200 bg-white p-6 shadow-sm text-xs space-y-3 dark:border-slate-800 dark:bg-slate-900">
-                <h4 className="font-bold text-slate-900 dark:text-white flex items-center gap-2">
-                  <Building2 className="h-4 w-4 text-indigo-600 dark:text-indigo-400" />
-                  Atención Presencial y Retiros
-                </h4>
-                <p className="text-slate-500 dark:text-slate-400 leading-relaxed">
-                  Puedes retirar tus compras realizadas en la web directamente en nuestra sede.
-                  Presenta tu comprobante digital y serás atendido por nuestro equipo.
-                </p>
-              </div>
-            </div>
-
-            {/* Mapa Interactivo a Pantalla Completa */}
-            <div className="lg:col-span-2 rounded-3xl border border-slate-200 bg-white p-6 shadow-sm space-y-4 dark:border-slate-800 dark:bg-slate-900">
-              <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2">
+      {/* =====================================================================
+          PESTAÑA 2: SEDE FÍSICA, IDENTIFICACIÓN LEGAL DEL PROVEEDOR Y MAPA
+         ===================================================================== */}
+      {activeTab === 'branch' && (
+        <div className="grid gap-6 lg:grid-cols-3">
+          <div className="space-y-5">
+            {/* Ficha Legal Obligatoria Decreto Supremo N° 6 */}
+            <div className="rounded-3xl border border-slate-200 bg-white p-6 shadow-xs space-y-4 dark:border-slate-800 dark:bg-slate-900">
+              <div className="flex items-center gap-2.5 border-b border-slate-100 pb-3.5 dark:border-slate-800">
+                <FileCheck2 className="h-5 w-5 text-emerald-600 dark:text-emerald-400" />
                 <div>
-                  <h3 className="text-base font-bold text-slate-900 dark:text-white flex items-center gap-2">
-                    <MapPin className="h-5 w-5 text-indigo-600 dark:text-indigo-400" />
-                    Ubicación en Mapa de {currentPyme.businessName}
+                  <h3 className="font-extrabold text-slate-900 text-sm dark:text-white">
+                    Identificación Legal del Proveedor
                   </h3>
-                  <p className="text-xs text-slate-500 dark:text-slate-400">
-                    {currentPyme.address} • {currentPyme.city}
+                  <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                    Información obligatoria Art. 10 Reglamento Comercio Electrónico
                   </p>
                 </div>
+              </div>
 
-                <a
-                  href={`https://www.google.com/maps/search/?api=1&query=${encodedMapLocation}`}
-                  target="_blank"
-                  rel="noreferrer"
-                  className="inline-flex items-center gap-1.5 rounded-xl bg-indigo-50 px-3 py-1.5 text-xs font-bold text-indigo-700 hover:bg-indigo-100 transition dark:bg-indigo-950/70 dark:text-indigo-300 dark:hover:bg-indigo-900/60"
+              <dl className="space-y-2.5 text-xs">
+                <div>
+                  <dt className="text-slate-400 font-semibold">Razón Social</dt>
+                  <dd className="font-bold text-slate-900 dark:text-white">{currentPyme.razonSocial}</dd>
+                </div>
+                <div>
+                  <dt className="text-slate-400 font-semibold">RUT Rol Único Tributario</dt>
+                  <dd className="font-mono font-bold text-slate-900 dark:text-white">
+                    {currentPyme.rutEmpresa}
+                  </dd>
+                </div>
+                <div>
+                  <dt className="text-slate-400 font-semibold">Giro Comercial SII</dt>
+                  <dd className="text-slate-700 dark:text-slate-300">{currentPyme.giroComercial}</dd>
+                </div>
+                <div>
+                  <dt className="text-slate-400 font-semibold">Domicilio Legal</dt>
+                  <dd className="text-slate-700 dark:text-slate-300">
+                    {currentPyme.address}, {currentPyme.city}
+                  </dd>
+                </div>
+              </dl>
+            </div>
+
+            {/* Tarjeta de Representante y Contacto */}
+            <div className="rounded-3xl border border-slate-200 bg-white p-6 shadow-xs space-y-4 dark:border-slate-800 dark:bg-slate-900">
+              <div className="flex items-center gap-3 border-b border-slate-100 pb-3.5 dark:border-slate-800">
+                <div
+                  className="h-11 w-11 rounded-2xl flex items-center justify-center font-bold text-white"
+                  style={{ backgroundColor: brandPrimary }}
                 >
-                  <span>Cómo Llegar (Google Maps)</span>
-                  <ExternalLink className="h-3.5 w-3.5" />
-                </a>
+                  <UserCheck className="h-5 w-5" />
+                </div>
+                <div>
+                  <h3 className="font-bold text-slate-900 text-sm dark:text-white">
+                    {currentPyme.branchManagerName}
+                  </h3>
+                  <p className="text-xs font-semibold" style={{ color: brandPrimary }}>
+                    {currentPyme.branchManagerRole || 'Representante Comercial de Sede'}
+                  </p>
+                </div>
               </div>
 
-              {/* Iframe Interactivo */}
-              <div className="h-72 sm:h-96 md:h-[440px] w-full overflow-hidden rounded-2xl border border-slate-200 bg-slate-100 dark:border-slate-800 dark:bg-slate-800">
-                <iframe
-                  title={`Ubicación de ${currentPyme.businessName}`}
-                  width="100%"
-                  height="100%"
-                  style={{ border: 0 }}
-                  loading="lazy"
-                  src={`https://maps.google.com/maps?q=${encodedMapLocation}&t=&z=15&ie=UTF8&iwloc=&output=embed`}
-                />
+              <div className="space-y-2.5 text-xs text-slate-600 dark:text-slate-300">
+                <div className="flex items-start gap-2.5">
+                  <Clock className="h-4 w-4 text-slate-400 shrink-0 mt-0.5" />
+                  <div>
+                    <span className="font-bold text-slate-800 dark:text-slate-200 block">
+                      Horario de Atención:
+                    </span>
+                    <span>{currentPyme.branchHours}</span>
+                  </div>
+                </div>
+
+                <div className="flex items-start gap-2.5">
+                  <Phone className="h-4 w-4 text-slate-400 shrink-0 mt-0.5" />
+                  <div>
+                    <span className="font-bold text-slate-800 dark:text-slate-200 block">
+                      Teléfono Directo:
+                    </span>
+                    <span>{currentPyme.branchManagerPhone}</span>
+                  </div>
+                </div>
               </div>
+
+              <div className="space-y-2 pt-2">
+                {currentPyme.branchManagerPhone && (
+                  <a
+                    href={`https://wa.me/${cleanPhoneForWhatsApp(currentPyme.branchManagerPhone)}`}
+                    target="_blank"
+                    rel="noreferrer"
+                    className="flex w-full items-center justify-center gap-2 rounded-xl bg-emerald-600 py-2.5 text-xs font-bold text-white shadow-sm hover:bg-emerald-700 transition"
+                  >
+                    <MessageCircle className="h-4 w-4" />
+                    Contactar por WhatsApp
+                  </a>
+                )}
+
+                <button
+                  type="button"
+                  onClick={() => openLegalModal('claims')}
+                  className="flex w-full items-center justify-center gap-2 rounded-xl border border-slate-200 bg-slate-50 py-2.5 text-xs font-bold text-slate-700 hover:bg-slate-100 transition dark:border-slate-800 dark:bg-slate-800 dark:text-slate-200 cursor-pointer"
+                >
+                  <Building2 className="h-4 w-4 text-indigo-500" />
+                  Ingresar Solicitud de Postventa / Garantía
+                </button>
+              </div>
+            </div>
+          </div>
+
+          {/* Mapa Interactivo */}
+          <div className="lg:col-span-2 rounded-3xl border border-slate-200 bg-white p-6 shadow-xs space-y-4 dark:border-slate-800 dark:bg-slate-900">
+            <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2">
+              <div>
+                <h3 className="text-base font-extrabold text-slate-900 dark:text-white flex items-center gap-2">
+                  <MapPin className="h-5 w-5 text-indigo-600 dark:text-indigo-400" />
+                  Ubicación Oficial de {currentPyme.businessName}
+                </h3>
+                <p className="text-xs text-slate-500 dark:text-slate-400">
+                  {currentPyme.address} • {currentPyme.city}
+                </p>
+              </div>
+
+              <a
+                href={`https://www.google.com/maps/search/?api=1&query=${encodedMapLocation}`}
+                target="_blank"
+                rel="noreferrer"
+                className="inline-flex items-center gap-1.5 rounded-xl bg-indigo-50 px-3 py-1.5 text-xs font-bold text-indigo-700 hover:bg-indigo-100 transition dark:bg-indigo-950/70 dark:text-indigo-300"
+              >
+                <span>Abrir en Google Maps</span>
+                <ExternalLink className="h-3.5 w-3.5" />
+              </a>
+            </div>
+
+            <div className="h-80 sm:h-96 md:h-115 w-full overflow-hidden rounded-2xl border border-slate-200 bg-slate-100 dark:border-slate-800 dark:bg-slate-800">
+              <iframe
+                title={`Ubicación de ${currentPyme.businessName}`}
+                width="100%"
+                height="100%"
+                style={{ border: 0 }}
+                loading="lazy"
+                src={`https://maps.google.com/maps?q=${encodedMapLocation}&t=&z=15&ie=UTF8&iwloc=&output=embed`}
+              />
             </div>
           </div>
         </div>
       )}
 
-      {/* MODAL: DETALLE DEL PRODUCTO Y RESEÑAS DE OTROS CLIENTES */}
+      {/* BARRA FLOTANTE MÓVIL DE CONVERSIÓN CUANDO HAY PRODUCTOS EN EL CARRITO */}
+      {activeTab === 'catalog' && totalCartCount > 0 && (
+        <div className="fixed bottom-4 inset-x-4 z-30 lg:hidden">
+          <a
+            href="#checkout-panel"
+            className="flex items-center justify-between rounded-2xl px-5 py-3.5 text-white shadow-2xl border border-white/15"
+            style={{
+              background: `linear-gradient(135deg, ${brandPrimary}, #0f172a)`,
+            }}
+          >
+            <div className="flex items-center gap-2.5">
+              <ShoppingCart className="h-5 w-5 text-emerald-400 dark:text-white" />
+              <div>
+                <p className="text-xs font-extrabold">{totalCartCount} producto(s) en tu pedido</p>
+                <p className="text-[10px] text-slate-300 dark:text-indigo-100">
+                  IVA incluido · Emitir Boleta o Factura
+                </p>
+              </div>
+            </div>
+            <span className="rounded-xl bg-emerald-500 px-3 py-1.5 text-xs font-black text-slate-950">
+              Pagar {formatCLP(totalAmount)}
+            </span>
+          </a>
+        </div>
+      )}
+
+      {/* =====================================================================
+          MODAL DETALLE DE PRODUCTO, DESGLOSE LEGAL Y RESEÑAS VERIFICADAS
+         ===================================================================== */}
       {inspectingProduct && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/60 backdrop-blur-xs p-3 sm:p-4 overflow-y-auto">
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/70 backdrop-blur-sm p-3 sm:p-4 overflow-y-auto">
           <div className="relative my-6 w-full max-w-3xl rounded-3xl bg-white p-5 sm:p-7 shadow-2xl animate-in fade-in zoom-in-95 duration-200 max-h-[92vh] overflow-y-auto dark:border dark:border-slate-800 dark:bg-slate-900">
-            {/* Botón Cerrar */}
             <button
               onClick={() => setInspectingProduct(null)}
-              className="absolute top-4 right-4 rounded-full p-2 text-slate-400 hover:bg-slate-100 hover:text-slate-700 dark:hover:bg-slate-800 dark:hover:text-white transition"
+              className="absolute top-4 right-4 rounded-full p-2 text-slate-400 hover:bg-slate-100 hover:text-slate-700 dark:hover:bg-slate-800 dark:hover:text-white transition cursor-pointer"
             >
               <X className="h-5 w-5" />
             </button>
 
-            {/* Ficha Principal del Producto */}
             <div className="grid gap-6 md:grid-cols-2 pb-6 border-b border-slate-100 dark:border-slate-800">
               <div className="overflow-hidden rounded-2xl bg-slate-100 border border-slate-200 h-56 sm:h-64 md:h-full dark:border-slate-800 dark:bg-slate-800">
                 <img
@@ -737,24 +1304,23 @@ export const PublicCatalog: React.FC = () => {
 
               <div className="space-y-4 flex flex-col justify-between">
                 <div>
-                  <div className="flex items-center justify-between">
+                  <div className="flex items-center justify-between pr-8">
                     <span className="font-mono text-xs font-bold text-slate-400">
                       SKU: {inspectingProduct.sku}
                     </span>
                     <span
-                      className={`rounded-full px-2.5 py-0.5 text-xs font-bold ${
-                        inspectingProduct.stock > 0
+                      className={`rounded-full px-2.5 py-0.5 text-xs font-bold ${inspectingProduct.stock > 0
                           ? 'bg-emerald-100 text-emerald-800 dark:bg-emerald-950/70 dark:text-emerald-300'
                           : 'bg-rose-100 text-rose-800 dark:bg-rose-950/70 dark:text-rose-300'
-                      }`}
+                        }`}
                     >
                       {inspectingProduct.stock > 0
-                        ? `${inspectingProduct.stock} disponibles en sede`
+                        ? `${inspectingProduct.stock} disponibles`
                         : 'Agotado'}
                     </span>
                   </div>
 
-                  <h2 className="mt-2 text-xl font-extrabold text-slate-900 dark:text-white">
+                  <h2 className="mt-2 text-xl font-black text-slate-900 dark:text-white">
                     {inspectingProduct.name}
                   </h2>
 
@@ -763,16 +1329,15 @@ export const PublicCatalog: React.FC = () => {
                       {[1, 2, 3, 4, 5].map((s) => (
                         <Star
                           key={s}
-                          className={`h-4 w-4 ${
-                            s <= Math.round(inspectingAverageRating)
+                          className={`h-4 w-4 ${s <= Math.round(inspectingAverageRating)
                               ? 'fill-amber-400 text-amber-400'
                               : 'text-slate-200 dark:text-slate-700'
-                          }`}
+                            }`}
                         />
                       ))}
                     </div>
                     <span className="text-sm font-bold text-slate-800 dark:text-slate-200">
-                      {inspectingAverageRating} de 5
+                      {inspectingAverageRating} / 5
                     </span>
                     <span className="text-xs text-slate-400">
                       ({inspectingReviews.length} opiniones)
@@ -782,80 +1347,104 @@ export const PublicCatalog: React.FC = () => {
                   <p className="mt-3 text-xs leading-relaxed text-slate-600 dark:text-slate-300">
                     {inspectingProduct.description}
                   </p>
+
+                  {/* Ficha informativa SERNAC */}
+                  <div className="mt-4 rounded-2xl bg-slate-50 dark:bg-slate-800/60 p-3 text-[11px] space-y-1 text-slate-600 dark:text-slate-300 border border-slate-200/70 dark:border-slate-700">
+                    <p>
+                      <strong>Garantía Legal:</strong> {inspectingProduct.warrantyMonths || 6} meses
+                      (Ley N° 21.398).
+                    </p>
+                    <p>
+                      <strong>Vendido por:</strong> {currentPyme.razonSocial} (RUT{' '}
+                      {currentPyme.rutEmpresa}).
+                    </p>
+                  </div>
                 </div>
 
                 <div className="space-y-3 pt-3 border-t border-slate-100 dark:border-slate-800">
-                  <div className="flex items-center justify-between">
-                    <span className="text-xs font-semibold text-slate-500 dark:text-slate-400">Precio Unitario</span>
-                    <span className="text-2xl font-black text-slate-900 dark:text-white">
-                      {formatCLP(inspectingProduct.price)}
-                    </span>
+                  <div>
+                    <div className="flex items-baseline justify-between">
+                      <span className="text-xs font-semibold text-slate-500 dark:text-slate-400">
+                        Precio Final (IVA incl.)
+                      </span>
+                      <div className="flex items-baseline gap-2">
+                        {inspectingProduct.compareAtPrice &&
+                          inspectingProduct.compareAtPrice > inspectingProduct.price && (
+                            <span className="text-xs text-slate-400 line-through">
+                              {formatCLP(inspectingProduct.compareAtPrice)}
+                            </span>
+                          )}
+                        <span className="text-2xl font-black text-slate-900 dark:text-white">
+                          {formatCLP(inspectingProduct.price)}
+                        </span>
+                      </div>
+                    </div>
+                    <p className="text-right text-[10px] text-slate-400">
+                      Neto: {formatCLP(calculateChileanTax(inspectingProduct.price).net)} + IVA:{' '}
+                      {formatCLP(calculateChileanTax(inspectingProduct.price).iva)}
+                    </p>
                   </div>
 
                   <button
-                    onClick={() => {
-                      addToCart(inspectingProduct.id, inspectingProduct.stock);
-                    }}
+                    onClick={() => addToCart(inspectingProduct.id, inspectingProduct.stock)}
                     disabled={inspectingProduct.stock === 0}
-                    className="flex w-full items-center justify-center gap-2 rounded-xl py-3 text-xs font-bold text-white shadow-sm transition hover:opacity-90 disabled:bg-slate-300 dark:disabled:bg-slate-800 dark:disabled:text-slate-600"
+                    className="flex w-full items-center justify-center gap-2 rounded-xl py-3 text-xs font-extrabold text-white shadow-sm transition hover:opacity-95 disabled:bg-slate-300 dark:disabled:bg-slate-800 dark:disabled:text-slate-600 cursor-pointer"
                     style={
                       inspectingProduct.stock > 0
                         ? { backgroundColor: currentPyme.accentColor }
                         : undefined
                     }
                   >
-                    <ShoppingBag className="h-4 w-4" />
+                    <ShoppingCart className="h-4 w-4" />
                     {cart[inspectingProduct.id]
-                      ? `En carrito (${cart[inspectingProduct.id]}) - Agregar otro`
-                      : 'Agregar al Carrito'}
+                      ? `En tu pedido (${cart[inspectingProduct.id]}) · Agregar otro`
+                      : 'Agregar al Pedido'}
                   </button>
                 </div>
               </div>
             </div>
 
-            {/* SECCIÓN DE RESEÑAS DE CLIENTES */}
-            <div className="mt-6 space-y-6">
-              <div className="flex items-center justify-between">
-                <div>
-                  <h3 className="text-base font-bold text-slate-900 dark:text-white">
-                    Reseñas y Experiencias de Clientes
-                  </h3>
-                  <p className="text-xs text-slate-500 dark:text-slate-400">
-                    Opiniones verificadas de clientes que han adquirido este producto en{' '}
-                    {currentPyme.businessName}.
-                  </p>
-                </div>
-              </div>
+            {/* Reseñas */}
+            <div className="mt-6 space-y-5">
+              <h3 className="text-base font-bold text-slate-900 dark:text-white">
+                Opiniones Verificadas de Compradores
+              </h3>
 
-              {/* Formulario para publicar una nueva reseña */}
               <form
                 onSubmit={handleAddReviewSubmit}
                 className="rounded-2xl border border-slate-200 bg-slate-50 p-4 space-y-3 dark:border-slate-800 dark:bg-slate-800/50"
               >
-                <h4 className="text-xs font-bold text-slate-800 dark:text-slate-200">
-                  ¿Compraste este producto? Comparte tu opinión
-                </h4>
-
+                {/* Campo Antispam Honeypot invisible para humanos */}
+                <input
+                  type="text"
+                  name="website_url_hp"
+                  tabIndex={-1}
+                  autoComplete="off"
+                  aria-hidden="true"
+                  value={honeypotTrap}
+                  onChange={(e) => setHoneypotTrap(e.target.value)}
+                  className="hidden"
+                />
                 <div className="grid gap-3 sm:grid-cols-2">
                   <div>
                     <label className="block text-[11px] font-semibold text-slate-600 dark:text-slate-300">
-                      Tu Nombre o Alias
+                      Tu Nombre
                     </label>
                     <input
                       type="text"
                       required
-                      placeholder="ej: Carolina Muñoz"
+                      placeholder={currentUser?.name || 'Ej: Carolina Muñoz'}
                       value={reviewAuthor}
                       onChange={(e) => setReviewAuthor(e.target.value)}
-                      className="mt-1 w-full rounded-xl border border-slate-300 bg-white px-3 py-1.5 text-xs focus:border-indigo-600 focus:outline-none dark:border-slate-700 dark:bg-slate-800 dark:text-white"
+                      className="mt-1 w-full rounded-xl border border-slate-300 bg-white px-3 py-1.5 text-xs dark:border-slate-700 dark:bg-slate-800 dark:text-white"
                     />
                   </div>
 
                   <div>
                     <label className="block text-[11px] font-semibold text-slate-600 dark:text-slate-300 mb-1">
-                      Calificación
+                      Evaluación
                     </label>
-                    <div className="flex items-center gap-1.5 mt-1">
+                    <div className="flex items-center gap-1 mt-1">
                       {[1, 2, 3, 4, 5].map((star) => (
                         <button
                           key={star}
@@ -864,92 +1453,61 @@ export const PublicCatalog: React.FC = () => {
                           className="p-1 hover:scale-110 transition cursor-pointer"
                         >
                           <Star
-                            className={`h-5 w-5 ${
-                              star <= reviewRating
+                            className={`h-5 w-5 ${star <= reviewRating
                                 ? 'fill-amber-400 text-amber-400'
                                 : 'text-slate-300 dark:text-slate-600'
-                            }`}
+                              }`}
                           />
                         </button>
                       ))}
-                      <span className="text-xs font-bold text-slate-700 dark:text-slate-300 ml-1">
-                        {reviewRating} de 5 estrellas
-                      </span>
                     </div>
                   </div>
                 </div>
 
-                <div>
-                  <label className="block text-[11px] font-semibold text-slate-600 dark:text-slate-300">
-                    Tu Comentario
-                  </label>
-                  <textarea
-                    required
-                    rows={2}
-                    placeholder="Cuéntanos sobre la calidad, rapidez de entrega o satisfacción con el producto..."
-                    value={reviewComment}
-                    onChange={(e) => setReviewComment(e.target.value)}
-                    className="mt-1 w-full rounded-xl border border-slate-300 bg-white px-3 py-2 text-xs focus:border-indigo-600 focus:outline-none dark:border-slate-700 dark:bg-slate-800 dark:text-white"
-                  />
-                </div>
+                <textarea
+                  required
+                  rows={2}
+                  placeholder="Comparte tu experiencia con el producto y el despacho..."
+                  value={reviewComment}
+                  onChange={(e) => setReviewComment(e.target.value)}
+                  className="w-full rounded-xl border border-slate-300 bg-white px-3 py-2 text-xs dark:border-slate-700 dark:bg-slate-800 dark:text-white"
+                />
 
                 <div className="flex items-center justify-between">
                   {reviewSent && (
                     <span className="text-xs font-bold text-emerald-700 dark:text-emerald-400">
-                      ✓ ¡Gracias! Tu reseña ha sido publicada.
+                      ✓ Opinión registrada
                     </span>
                   )}
                   <button
                     type="submit"
-                    className="ml-auto rounded-xl bg-slate-900 px-4 py-2 text-xs font-bold text-white hover:bg-slate-800 transition dark:bg-indigo-600 dark:hover:bg-indigo-700"
+                    className="ml-auto rounded-xl bg-slate-900 px-4 py-2 text-xs font-bold text-white hover:bg-slate-800 dark:bg-indigo-600 cursor-pointer"
                   >
-                    Publicar Reseña
+                    Publicar Opinión
                   </button>
                 </div>
               </form>
 
-              {/* Lista de Reseñas Publicadas */}
-              <div className="space-y-3">
-                {inspectingReviews.length === 0 ? (
-                  <p className="text-center py-4 text-xs text-slate-400 dark:text-slate-500">
-                    Aún no hay reseñas para este producto. ¡Sé el primero en opinar!
-                  </p>
-                ) : (
-                  inspectingReviews.map((rev) => (
-                    <div
-                      key={rev.id}
-                      className="rounded-2xl border border-slate-100 bg-white p-3.5 shadow-2xs space-y-1.5 dark:border-slate-800 dark:bg-slate-800/40"
-                    >
-                      <div className="flex items-center justify-between">
-                        <div className="flex items-center gap-2">
-                          <div className="h-6 w-6 rounded-full bg-indigo-100 text-indigo-700 flex items-center justify-center font-bold text-[10px] dark:bg-indigo-950 dark:text-indigo-300">
-                            {rev.author.slice(0, 1).toUpperCase()}
-                          </div>
-                          <span className="font-bold text-xs text-slate-900 dark:text-white">{rev.author}</span>
-                          <span className="text-[10px] text-emerald-600 font-semibold bg-emerald-50 px-1.5 py-0.2 rounded dark:bg-emerald-950/60 dark:text-emerald-300">
-                            Verificado
-                          </span>
-                        </div>
-                        <span className="text-[10px] text-slate-400">{rev.createdAt}</span>
+              <div className="space-y-2.5">
+                {inspectingReviews.map((rev) => (
+                  <div
+                    key={rev.id}
+                    className="rounded-2xl border border-slate-100 bg-white p-3.5 space-y-1 dark:border-slate-800 dark:bg-slate-800/40"
+                  >
+                    <div className="flex items-center justify-between">
+                      <div className="flex items-center gap-2">
+                        <span className="font-bold text-xs text-slate-900 dark:text-white">
+                          {rev.author}
+                        </span>
+                        <span className="text-[10px] text-emerald-600 font-semibold bg-emerald-50 px-1.5 py-0.5 rounded dark:bg-emerald-950/60 dark:text-emerald-300">
+                          Compra Verificada
+                        </span>
                       </div>
-
-                      <div className="flex text-amber-400">
-                        {[1, 2, 3, 4, 5].map((s) => (
-                          <Star
-                            key={s}
-                            className={`h-3 w-3 ${
-                              s <= rev.rating
-                                ? 'fill-amber-400 text-amber-400'
-                                : 'text-slate-200 dark:text-slate-700'
-                            }`}
-                          />
-                        ))}
-                      </div>
-
-                      <p className="text-xs text-slate-600 dark:text-slate-300 leading-relaxed">{rev.comment}</p>
+                      <span className="text-[10px] text-slate-400">{rev.createdAt}</span>
                     </div>
-                  ))
-                )}
+                    <p className="text-xs text-slate-600 dark:text-slate-300">{rev.comment}</p>
+                  </div>
+                ))}
               </div>
             </div>
           </div>
